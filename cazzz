@@ -1,0 +1,1844 @@
+// ==UserScript==
+// @name         DIZZY Casino Helper (add-on)
+// @namespace    dizzy-casino-helper
+// @version      1.0.0
+// @description  Помощник казино для play.samp.directory: Blackjack (базисная стратегия, авто-игра), Crash, Mines, статистика, проверка честности. Работает отдельно или вместе с DIZZY MULTIHACK.
+// @match        https://play.samp.directory/*
+// @run-at       document-start
+// @grant        unsafeWindow
+// @noframes
+// ==/UserScript==
+
+/* ============================================================================
+ * DIZZY CASINO HELPER v1.0.0
+ * Add-on module for DIZZY MULTIHACK (play.samp.directory).
+ *
+ * Что делает:
+ *  - Blackjack: авто-бет, авто-игра по базисной стратегии, рекомендации,
+ *    Hi-Lo счёт карт (экспериментально), статистика, стоп-лосс/тейк-профит.
+ *  - Crash: авто-бет, авто-кэшаут (серверный или клиентский), проверка
+ *    честности истории, обнаружение утечки seed текущего раунда, статистика.
+ *  - Mines: авто-бет, авто-пик случайных клеток, авто-кэшаут после N пиков,
+ *    проверка честности, обнаружение утечки seed и авто-пик безопасных клеток.
+ *  - Общий журнал команд/событий и диагностика.
+ *
+ * Честно: серверный RNG так не изменить. Помощник повышает дисциплину и
+ * качество решений (базисная стратегия, авто-кэшаут, контроль сессии), а
+ * реальное преимущество появляется только если сервер сам раскрывает seed
+ * раньше времени — такие случаи модуль ловит и использует автоматически.
+ * ========================================================================== */
+(function () {
+  'use strict';
+
+  var W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+  if (W.__wmCasinoHelperV1) return;
+  W.__wmCasinoHelperV1 = true;
+
+  var VERSION = '1.0.0';
+  var STORAGE_KEY = 'wm.casino.v1';
+
+  /* ----------------------------------------------------------------------- */
+  /* Утилиты                                                                  */
+  /* ----------------------------------------------------------------------- */
+  function isNum(v) { return typeof v === 'number' && isFinite(v); }
+  function toNum(v, def) { var n = Number(v); return isFinite(n) ? n : def; }
+  function toInt(v, def) { var n = toNum(v, def); return Math.round(n); }
+  function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+  function round2(n) { return Math.round(n * 100) / 100; }
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+  function timeStr(ts) { var d = new Date(ts); return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds()); }
+  function fmtMoney(n) {
+    n = toNum(n, 0);
+    var sign = n > 0 ? '+' : (n < 0 ? '-' : '');
+    return sign + '$' + Math.abs(Math.round(n)).toLocaleString('en-US');
+  }
+  function getPath(obj, path) {
+    var parts = String(path).split('.'), cur = obj, i;
+    for (i = 0; i < parts.length; i++) {
+      if (cur == null) return undefined;
+      cur = cur[parts[i]];
+    }
+    return cur;
+  }
+  function setPath(obj, path, val) {
+    var parts = String(path).split('.'), cur = obj, i;
+    for (i = 0; i < parts.length - 1; i++) {
+      if (cur[parts[i]] == null || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+      cur = cur[parts[i]];
+    }
+    cur[parts[parts.length - 1]] = val;
+  }
+
+  var DEFAULT_CFG = {
+    ui: { open: true, tab: 'bj', collapsed: false, x: null, y: null },
+    bj: { autoPlay: false, autoBet: false, bet: 100, h17: false, countBet: false, decks: 6, stopLoss: 0, takeProfit: 0 },
+    crash: { autoBet: false, bet: 100, target: 2, serverAuto: true, stopLoss: 0, takeProfit: 0 },
+    mines: { autoBet: false, bet: 100, pickTarget: 3, stopLoss: 0, takeProfit: 0 }
+  };
+  function emptyStats() {
+    return {
+      bj: { hands: 0, wins: 0, losses: 0, pushes: 0, blackjacks: 0, net: 0 },
+      crash: { rounds: 0, wins: 0, losses: 0, net: 0, verified: 0, bad: 0 },
+      mines: { bets: 0, wins: 0, losses: 0, net: 0, picks: 0, verified: 0, bad: 0 }
+    };
+  }
+  function mergeCfg(dst, src) {
+    if (!src || typeof src !== 'object') return dst;
+    ['ui', 'bj', 'crash', 'mines'].forEach(function (sec) {
+      if (!src[sec] || typeof src[sec] !== 'object') return;
+      Object.keys(dst[sec]).forEach(function (k) {
+        if (src[sec][k] !== undefined && typeof src[sec][k] !== typeof dst[sec][k] && src[sec][k] !== null) {
+          // тип не совпал (например, x/y) — всё равно пробуем число
+          if (typeof dst[sec][k] === 'number') { var n = Number(src[sec][k]); if (isFinite(n)) dst[sec][k] = n; }
+          return;
+        }
+        dst[sec][k] = src[sec][k];
+      });
+    });
+    return dst;
+  }
+  function mergeStats(dst, src) {
+    if (!src || typeof src !== 'object') return dst;
+    ['bj', 'crash', 'mines'].forEach(function (sec) {
+      if (!src[sec] || typeof src[sec] !== 'object') return;
+      Object.keys(dst[sec]).forEach(function (k) {
+        var n = Number(src[sec][k]);
+        if (isFinite(n)) dst[sec][k] = n;
+      });
+    });
+    return dst;
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Состояние                                                                */
+  /* ----------------------------------------------------------------------- */
+  var S = {
+    ws: null,
+    wsConnected: false,
+    wsUrl: '',
+    cfg: clone(DEFAULT_CFG),
+    stats: emptyStats(),
+    log: [],
+    lastRaw: { bj: null, crash: null, mines: null },
+    crash: {
+      msg: null, at: 0, roundKey: '', leak: null, leakFor: '', leakBusy: false,
+      lastBetKey: '', lastBetAt: 0, cashSentKey: '', cashSentAt: 0,
+      settledKey: '', sessionNet: 0, sessionRounds: 0, autoDisabled: false,
+      betErrors: 0, err: '', lastErrKey: '', verify: {}, verifyCount: 0
+    },
+    mines: {
+      msg: null, at: 0, roundKey: '', leak: null, leakFor: '', leakBusy: false,
+      betPendingUntil: 0, pickWait: null, badPickSig: '', badPickCells: [], activeKey: '',
+      cashSentFor: '', cashSentAt: 0, settledKey: '', sessionNet: 0, sessionRounds: 0,
+      autoDisabled: false, betErrors: 0, err: '', lastErrKey: '', verify: {}, badPickErrors: 0
+    },
+    bj: {
+      msg: null, at: 0, sessionNet: 0, sessionHands: 0, autoDisabled: false,
+      lastSentKey: '', lastSentAt: 0, doubleTriedKey: '', lastBetKey: '', lastBetAt: 0,
+      betErrors: 0, err: '', lastErrKey: '', lastCountedKey: '', runningCount: 0,
+      cardsSeen: 0, advice: '', lastDecision: '', settledKey: ''
+    }
+  };
+
+  function loadStore() {
+    try {
+      var raw = W.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      var d = JSON.parse(raw);
+      if (d && d.cfg) mergeCfg(S.cfg, d.cfg);
+      if (d && d.stats) mergeStats(S.stats, d.stats);
+    } catch (e) { /* ignore */ }
+    S.cfg.ui.open = S.cfg.ui.open !== false;
+    S.cfg.ui.tab = ['bj', 'crash', 'mines', 'diag'].indexOf(S.cfg.ui.tab) >= 0 ? S.cfg.ui.tab : 'bj';
+    S.cfg.ui.collapsed = !!S.cfg.ui.collapsed;
+    if (S.cfg.ui.x != null && !isNum(Number(S.cfg.ui.x))) S.cfg.ui.x = null;
+    if (S.cfg.ui.y != null && !isNum(Number(S.cfg.ui.y))) S.cfg.ui.y = null;
+    ['bj', 'crash', 'mines'].forEach(function (sec) {
+      S.cfg[sec].stopLoss = Math.max(0, toNum(S.cfg[sec].stopLoss, 0));
+      S.cfg[sec].takeProfit = Math.max(0, toNum(S.cfg[sec].takeProfit, 0));
+      S.cfg[sec].bet = clamp(toInt(S.cfg[sec].bet, 100), 10, 100000);
+    });
+    S.cfg.crash.target = round2(clamp(toNum(S.cfg.crash.target, 2), 1.01, 999));
+    S.cfg.mines.pickTarget = clamp(toInt(S.cfg.mines.pickTarget, 3), 1, 24);
+    S.cfg.bj.decks = clamp(toInt(S.cfg.bj.decks, 6), 1, 8);
+  }
+  var saveTimer = null;
+  function saveSoon() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(function () {
+      saveTimer = null;
+      try { W.localStorage.setItem(STORAGE_KEY, JSON.stringify({ v: 1, cfg: S.cfg, stats: S.stats })); } catch (e) { /* ignore */ }
+    }, 250);
+  }
+  function log(kind, text) {
+    var line = { t: Date.now(), kind: kind || 'info', text: String(text).slice(0, 400) };
+    S.log.push(line);
+    if (S.log.length > 60) S.log.shift();
+    try { if (W.console && W.console.log) W.console.log('[CASINO]', line.text); } catch (e) { /* ignore */ }
+    scheduleUI();
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Криптография / проверка честности                                         */
+  /* ----------------------------------------------------------------------- */
+  var _TE = W.TextEncoder || (typeof TextEncoder !== 'undefined' ? TextEncoder : null);
+  var _subtle = (W.crypto && W.crypto.subtle) || (typeof crypto !== 'undefined' && crypto ? crypto.subtle : null);
+  function sha256Hex(str) {
+    if (!_subtle || !_TE) return Promise.resolve(null);
+    try {
+      var data = new _TE().encode(String(str));
+      return _subtle.digest('SHA-256', data).then(function (buf) {
+        var b = new Uint8Array(buf), out = '', i;
+        for (i = 0; i < b.length; i++) out += (b[i] < 16 ? '0' : '') + b[i].toString(16);
+        return out;
+      })['catch'](function () { return null; });
+    } catch (e) { return Promise.resolve(null); }
+  }
+  function crashPointFromHash(h, edge, top) {
+    if (typeof h !== 'string' || h.length < 13) return null;
+    var u = parseInt(h.slice(0, 13), 16) / 0x10000000000000;
+    if (!isFinite(u)) return null;
+    if (u >= 1) u = 1 - 1e-15;
+    var e = isNum(edge) ? edge : 0.03;
+    var t = isNum(top) && top > 0 ? top : 100;
+    var raw = Math.floor((1 - e) / (1 - u) * 100 + 1e-9);
+    return Math.max(1, Math.max(100, Math.min(100 * t, raw)) / 100);
+  }
+  function verifyCrashEntry(entry, edge, top) {
+    if (!entry || typeof entry.seed !== 'string' || typeof entry.hash !== 'string' || !isNum(entry.crash)) return Promise.resolve(null);
+    return Promise.all([sha256Hex(entry.seed), sha256Hex('crash:' + entry.seed)]).then(function (hs) {
+      if (!hs[0] || !hs[1]) return null;
+      if (hs[0] !== String(entry.hash).toLowerCase()) return false;
+      var pred = crashPointFromHash(hs[1], edge, top);
+      if (pred == null) return null;
+      return Math.abs(pred - entry.crash) < 0.0051;
+    });
+  }
+  function crashPointFromSeed(seed, edge, top) {
+    return sha256Hex('crash:' + seed).then(function (h) {
+      if (!h) return null;
+      return crashPointFromHash(h, edge, top);
+    });
+  }
+  function minesShuffle(seedStr) {
+    var arr = [], i;
+    for (i = 0; i < 64; i++) arr.push(i);
+    var chain = Promise.resolve();
+    function step(l) {
+      if (l <= 0) return Promise.resolve(arr);
+      chain = chain.then(function () {
+        return sha256Hex('mines:' + seedStr + ':' + l);
+      }).then(function (h) {
+        if (!h) return null;
+        var r = Math.floor(parseInt(h.slice(0, 13), 16) / 0x10000000000000 * (l + 1));
+        var tmp = arr[l]; arr[l] = arr[r]; arr[r] = tmp;
+        return null;
+      });
+      return chain.then(function () { return l > 1 ? step(l - 1) : arr; });
+    }
+    return step(63);
+  }
+  function verifyMinesSeed(m, roundKey) {
+    if (!m || typeof m.seed !== 'string' || !m.seed || typeof m.hash !== 'string') return Promise.resolve(null);
+    var seed = m.seed, hash = String(m.hash).toLowerCase(), step = toInt(m.step, 0);
+    var mineCount = clamp(toInt(m.mines, 0), 0, 64);
+    if (mineCount <= 0 || mineCount >= 64) return Promise.resolve(null);
+    return sha256Hex(seed).then(function (h) {
+      if (!h || h !== hash) return null;
+      var seedStr = step > 0 ? seed + ':' + step : seed;
+      return minesShuffle(seedStr).then(function (order) {
+        if (!order) return null;
+        var mineSet = {};
+        var i, board = typeof m.board === 'string' ? m.board : '';
+        for (i = 0; i < mineCount; i++) mineSet[order[i]] = true;
+        // Сверяем с уже открытыми клетками, чтобы не доверять неверной трактовке seed.
+        for (i = 0; i < Math.min(64, board.length); i++) {
+          var ch = board[i];
+          if (ch === 's' && mineSet[i]) return null;
+          if ((ch === 'x' || ch === 'm') && !mineSet[i]) return null;
+        }
+        var picks = m.mine && Array.isArray(m.mine.picks) ? m.mine.picks : [];
+        for (i = 0; i < picks.length; i++) {
+          var c = picks[i];
+          if (mineSet[c] && board.charAt(c) !== 'x' && board.charAt(c) !== 'm') return null;
+        }
+        var safe = [];
+        for (i = mineCount; i < 64; i++) safe.push(order[i]);
+        safe.sort(function (a, b) { return a - b; });
+        return { mineSet: mineSet, safe: safe, mines: mineCount, key: roundKey + '|' + seed + '|' + hash, seed: seed };
+      });
+    })['catch'](function () { return null; });
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Очередь исходящих команд (вставляются в обычные "me" пакеты как say)       */
+  /* ----------------------------------------------------------------------- */
+  var cmdQueue = [];
+  var lastCmdSentAt = -1e9;
+  var CMD_GAP_MS = 500;
+  var CMD_QUEUE_MAX = 8;
+  function queueCmd(text, opts) {
+    opts = opts || {};
+    text = String(text == null ? '' : text).trim().slice(0, 120);
+    if (!text) return false;
+    var i;
+    for (i = 0; i < cmdQueue.length; i++) if (cmdQueue[i].text === text) return false;
+    if (cmdQueue.length >= CMD_QUEUE_MAX) cmdQueue.shift();
+    cmdQueue.push({ text: text, at: performance.now(), ttl: toNum(opts.ttl, 3500), source: opts.source || 'auto' });
+    return true;
+  }
+  function takeCommand(now) {
+    while (cmdQueue.length) {
+      var c = cmdQueue[0];
+      if (now - c.at > c.ttl) {
+        cmdQueue.shift();
+        log('warn', 'Команда устарела и удалена: ' + c.text);
+        continue;
+      }
+      if (now - lastCmdSentAt < CMD_GAP_MS) return null;
+      cmdQueue.shift();
+      lastCmdSentAt = now;
+      return c;
+    }
+    return null;
+  }
+  /* ----------------------------------------------------------------------- */
+  /* WebSocket перехват                                                       */
+  /* ----------------------------------------------------------------------- */
+  function attachSocket(ws, url) {
+    try {
+      S.ws = ws;
+      S.wsUrl = url;
+      S.wsConnected = ws.readyState === 1;
+    } catch (e) { /* ignore */ }
+    try {
+      ws.addEventListener('open', function () { S.wsConnected = true; scheduleUI(); });
+      ws.addEventListener('close', function () {
+        S.wsConnected = false;
+        if (S.ws === ws) S.ws = null;
+        scheduleUI();
+      });
+      ws.addEventListener('error', function () { S.wsConnected = false; scheduleUI(); });
+    } catch (e) { /* ignore */ }
+    try {
+      var origSend = ws.send;
+      if (typeof origSend === 'function') {
+        ws.send = function (data) {
+          var out = data;
+          try { out = outboundHook(data); } catch (e) { out = data; }
+          return origSend.call(this, out);
+        };
+      }
+    } catch (e) { /* ignore */ }
+    try { ws.addEventListener('message', onSocketMessage); } catch (e) { /* ignore */ }
+  }
+
+  function outboundHook(data) {
+    if (typeof data !== 'string') return data;
+    if (data.indexOf('"t":"me"') < 0) return data;
+    var msg;
+    try { msg = JSON.parse(data); } catch (e) { return data; }
+    if (!msg || msg.t !== 'me') return data;
+    var changed = false;
+    // Если игрок сам что-то пишет в чат, выдерживаем паузу, чтобы не попасть под серверный лимит.
+    if (msg.say) lastCmdSentAt = performance.now();
+    if (!msg.say) {
+      var c = takeCommand(performance.now());
+      if (c) {
+        msg.say = c.text;
+        changed = true;
+        log('cmd', '→ ' + c.text);
+      }
+    }
+    return changed ? JSON.stringify(msg) : data;
+  }
+
+  function onSocketMessage(ev) {
+    try {
+      var data = ev && ev.data;
+      if (typeof data !== 'string' || data.length < 8) return;
+      if (data.indexOf('"t":"') < 0) return;
+      if (data.indexOf('"bj"') < 0 && data.indexOf('"crash"') < 0 && data.indexOf('"mines"') < 0) return;
+      var m = JSON.parse(data);
+      if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
+      if (m.t === 'crash') onCrashMessage(m);
+      else if (m.t === 'mines') onMinesMessage(m);
+      else if (m.t === 'bj') onBjMessage(m);
+    } catch (e) {
+      try { log('error', 'Ошибка разбора WS: ' + (e && e.message ? e.message : e)); } catch (e2) { /* ignore */ }
+    }
+  }
+
+  function installWsHook() {
+    try {
+      var Orig = W.WebSocket;
+      if (typeof Orig !== 'function' || Orig.__wmCasinoWrapped) return;
+      function WrappedWebSocket(url, protocols) {
+        var ws;
+        if (arguments.length > 1) ws = new Orig(url, protocols);
+        else ws = new Orig(url);
+        try {
+          if (typeof url === 'string' && url.indexOf('/api/world/live') >= 0) attachSocket(ws, url);
+          else attachSocket(ws, String(url));
+        } catch (e) { /* ignore */ }
+        return ws;
+      }
+      WrappedWebSocket.prototype = Orig.prototype;
+      try {
+        WrappedWebSocket.CONNECTING = Orig.CONNECTING;
+        WrappedWebSocket.OPEN = Orig.OPEN;
+        WrappedWebSocket.CLOSING = Orig.CLOSING;
+        WrappedWebSocket.CLOSED = Orig.CLOSED;
+        WrappedWebSocket.__wmCasinoWrapped = true;
+      } catch (e) { /* ignore */ }
+      W.WebSocket = WrappedWebSocket;
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* CRASH                                                                    */
+  /* ----------------------------------------------------------------------- */
+  function crashRoundKey(m) {
+    var n = m && m.n != null ? String(m.n) : '';
+    var h = m && m.hash != null ? String(m.hash) : '';
+    if (n) return 'r' + n;
+    if (h) return 'h' + h;
+    return 'since|' + (m && m.since != null ? String(m.since) : '0');
+  }
+  function crashAt(m, at, now) {
+    if (!m) return 1;
+    if (m.phase === 'run') {
+      var elapsed = (toNum(m.since, 0) + Math.max(0, now - at)) / 1000;
+      var rate = toNum(m.rate, 0);
+      var v = elapsed <= 0 ? 1 : Math.floor(100 * Math.exp(rate * elapsed) + 1e-9) / 100;
+      var top = isNum(m.top) ? m.top : 100;
+      return Math.min(v, top);
+    }
+    if (m.phase === 'crashed') return isNum(m.crash) ? m.crash : 1;
+    return 1;
+  }
+  function safeTarget(predicted) {
+    if (!isNum(predicted)) return null;
+    var t = Math.floor((predicted - 0.02) * 100 + 1e-9) / 100;
+    if (t < 1.01) return null;
+    return Math.min(999, t);
+  }
+  function fmtTarget(t) { return (Math.round(t * 100) / 100).toFixed(2); }
+  function crashLeakForCurrent() {
+    var L = S.crash.leak;
+    if (!L || !L.key) return null;
+    if (L.key.indexOf(S.crash.roundKey + '|') !== 0) return null;
+    return L;
+  }
+  function crashSeedPending() {
+    var m = S.crash.msg;
+    if (!m || typeof m.seed !== 'string' || !m.seed) return false;
+    return S.crash.leakBusy && S.crash.leakFor.indexOf(S.crash.roundKey + '|') === 0;
+  }
+  function updateCrashLeak(m, roundKey) {
+    var seed = m && typeof m.seed === 'string' ? m.seed : '';
+    var hash = m && typeof m.hash === 'string' ? m.hash : '';
+    if (m.phase === 'crashed') {
+      if (S.crash.leakFor && S.crash.leakFor.indexOf(roundKey + '|') === 0) {
+        S.crash.leakFor = '';
+        S.crash.leakBusy = false;
+        S.crash.leak = null;
+      }
+      return;
+    }
+    // Если в очередном сообщении раунда seed/hash не пришли — не теряем уже найденную утечку.
+    if (!seed || !hash) return;
+    var key = roundKey + '|' + seed + '|' + hash;
+    if (S.crash.leakFor === key) return;
+    S.crash.leakFor = key;
+    S.crash.leakBusy = true;
+    S.crash.leak = null;
+    (function () {
+      sha256Hex(seed).then(function (h) {
+        if (S.crash.leakFor !== key) return null;
+        if (!h || h !== hash.toLowerCase()) return null;
+        return crashPointFromSeed(seed, isNum(m.edge) ? m.edge : 0.03, isNum(m.top) ? m.top : 100).then(function (pred) {
+          return pred;
+        });
+      }).then(function (pred) {
+        if (S.crash.leakFor !== key) return;
+        S.crash.leakBusy = false;
+        if (isNum(pred)) {
+          var cur = S.crash.msg && crashRoundKey(S.crash.msg) === roundKey ? S.crash.msg : null;
+          if (cur && cur.phase === 'crashed') return;
+          S.crash.leak = { predicted: pred, key: key, seed: seed };
+          log('leak', 'CRASH: seed раскрыт до конца раунда! Предсказание: ' + pred.toFixed(2) + 'x');
+          autoCrashTick();
+        } else {
+          S.crash.leak = null;
+        }
+        scheduleUI();
+      })['catch'](function () {
+        if (S.crash.leakFor === key) { S.crash.leakBusy = false; S.crash.leak = null; scheduleUI(); }
+      });
+    })();
+  }
+  function verifyCrashHistory(m) {
+    var hist = m && Array.isArray(m.history) ? m.history : null;
+    if (!hist) return;
+    var edge = isNum(m.edge) ? m.edge : 0.03;
+    var top = isNum(m.top) ? m.top : 100;
+    var i, e, id;
+    for (i = 0; i < hist.length && i < 30; i++) {
+      e = hist[i];
+      if (!e || typeof e.seed !== 'string' || typeof e.hash !== 'string' || !isNum(e.crash)) continue;
+      id = String(e.n != null ? e.n : e.hash);
+      if (S.crash.verify[id]) continue;
+      S.crash.verify[id] = 'pending';
+      S.crash.verifyCount++;
+      (function (entry, key) {
+        verifyCrashEntry(entry, edge, top).then(function (ok) {
+          if (ok === null) { delete S.crash.verify[key]; return; }
+          S.crash.verify[key] = !!ok;
+          if (ok) S.stats.crash.verified++; else { S.stats.crash.bad++; log('warn', 'CRASH: запись #' + key + ' не прошла проверку честности'); }
+          saveSoon(); scheduleUI();
+        });
+      })(e, id);
+    }
+    if (S.crash.verifyCount > 400) { S.crash.verify = {}; S.crash.verifyCount = 0; }
+  }
+  function crashNetFor(mine, phase) {
+    if (!mine) return null;
+    var bet = toNum(mine.bet, 0);
+    var out = toNum(mine.out, 0);
+    if (out > 0) {
+      var paid = isNum(mine.paid) ? mine.paid : bet * out;
+      return paid - bet;
+    }
+    if (phase === 'crashed') return -bet;
+    return null;
+  }
+  function settleCrash(m, roundKey) {
+    if (!m || !m.mine || !roundKey) return;
+    if (S.crash.settledKey === roundKey) return;
+    var net = crashNetFor(m.mine, m.phase);
+    if (net === null) return;
+    S.crash.settledKey = roundKey;
+    var c = S.stats.crash;
+    c.rounds++;
+    if (net > 0) c.wins++; else if (net < 0) c.losses++;
+    c.net += net;
+    S.crash.sessionNet += net;
+    S.crash.sessionRounds++;
+    log(net >= 0 ? 'win' : 'lose', 'CRASH #' + (m.n != null ? m.n : '?') + ': ' + fmtMoney(net) + (m.mine.auto > 0 ? ' (auto ' + fmtTarget(toNum(m.mine.auto, 0)) + 'x)' : (toNum(m.mine.out, 0) > 0 ? ' @ ' + fmtTarget(toNum(m.mine.out, 0)) + 'x' : ' crash ' + (isNum(m.crash) ? m.crash.toFixed(2) + 'x' : ''))));
+    maybeStopCrash();
+    saveSoon();
+  }
+  function maybeStopCrash() {
+    if (!S.cfg.crash.autoBet || S.crash.autoDisabled) return;
+    var why = sessionLimitHit('crash', S.crash.sessionNet);
+    if (why) stopAuto('crash', why);
+  }
+  function autoCrashTick() {
+    try {
+      if (!S.cfg.crash.autoBet || S.crash.autoDisabled) return;
+      var m = S.crash.msg;
+      if (!m) return;
+      var now = performance.now(), at = S.crash.at, key = S.crash.roundKey;
+      var phase = m.phase || 'none';
+      var mine = m.mine || null;
+      var leak = crashLeakForCurrent();
+      var bet = clamp(toInt(S.cfg.crash.bet, 100), 10, 100000);
+      var target = round2(clamp(toNum(S.cfg.crash.target, 2), 1.01, 999));
+      if (phase === 'bets' && !mine) {
+        if (crashSeedPending()) return;
+        if (S.crash.lastBetKey === key) return;
+        if (isNum(m.in)) {
+          var left = m.in - (now - at);
+          if (left < 900) return;
+        }
+        var sendTarget = target;
+        if (leak) {
+          var st = safeTarget(leak.predicted);
+          if (st == null) {
+            S.crash.lastBetKey = key;
+            log('info', 'CRASH: раунд #' + (m.n != null ? m.n : '?') + ' пропущен — seed даёт ' + leak.predicted.toFixed(2) + 'x');
+            scheduleUI();
+            return;
+          }
+          if (sendTarget > st) sendTarget = st;
+        }
+        var serverAuto = !!S.cfg.crash.serverAuto;
+        var cmd = serverAuto ? ('/crash bet ' + bet + ' ' + fmtTarget(Math.min(999, Math.max(1.01, sendTarget)))) : ('/crash bet ' + bet);
+        S.crash.lastBetKey = key;
+        S.crash.lastBetAt = now;
+        S.crash.err = '';
+        queueCmd(cmd, { ttl: 2500, source: 'crash' });
+        log('cmd', 'CRASH: ' + cmd + (leak ? ' [seed→' + leak.predicted.toFixed(2) + 'x, цель ' + fmtTarget(sendTarget) + ']' : ''));
+        scheduleUI();
+        return;
+      }
+      if (phase === 'run' && mine && !(toNum(mine.out, 0) > 0)) {
+        var cashAt = 0;
+        if (leak) {
+          var st2 = safeTarget(leak.predicted);
+          cashAt = st2 == null ? 1.01 : st2;
+        } else if (!(toNum(mine.auto, 0) > 0)) {
+          cashAt = target;
+        }
+        if (cashAt > 0) {
+          var live = crashAt(m, at, now);
+          if (live + 1e-9 >= cashAt) {
+            if (S.crash.cashSentKey === key && now - S.crash.cashSentAt < 1800) return;
+            S.crash.cashSentKey = key;
+            S.crash.cashSentAt = now;
+            queueCmd('/crash cash', { ttl: 1500, source: 'crash' });
+            log('cmd', 'CRASH: /crash cash @ ' + live.toFixed(2) + 'x (цель ' + fmtTarget(cashAt) + 'x' + (leak ? ', seed→' + leak.predicted.toFixed(2) + 'x' : '') + ')');
+            scheduleUI();
+          }
+        }
+      }
+    } catch (e) { log('error', 'autoCrashTick: ' + (e && e.message ? e.message : e)); }
+  }
+  function onCrashMessage(m) {
+    var now = performance.now(), at = now;
+    var prev = S.crash.msg, prevKey = S.crash.roundKey, prevAt = S.crash.at;
+    var roundKey = crashRoundKey(m);
+    S.lastRaw.crash = m;
+    if (prev && prevKey && roundKey !== prevKey && prev.mine) {
+      settleCrash(prev, prevKey);
+    }
+    if (roundKey !== prevKey) {
+      S.crash.roundKey = roundKey;
+      S.crash.cashSentKey = '';
+      S.crash.cashSentAt = 0;
+      S.crash.err = '';
+      S.crash.lastErrKey = '';
+      S.crash.leak = null;
+      S.crash.leakFor = '';
+      S.crash.leakBusy = false;
+    }
+    S.crash.msg = m;
+    S.crash.at = at;
+    if (m.mine) S.crash.betErrors = 0;
+    verifyCrashHistory(m);
+    updateCrashLeak(m, roundKey);
+    if (m.phase === 'crashed' && m.mine) settleCrash(m, roundKey);
+    if (typeof m.err === 'string' && m.err) {
+      var ek = roundKey + '|' + m.err;
+      if (S.crash.lastErrKey !== ek) {
+        S.crash.lastErrKey = ek;
+        S.crash.err = m.err;
+        log('warn', 'CRASH: сервер: ' + m.err);
+      }
+      if (m.phase === 'bets' && !m.mine) {
+        S.crash.betErrors++;
+        if (S.crash.betErrors >= 3) stopAuto('crash', 'сервер 3 раза отклонил ставку');
+        else { S.crash.lastBetKey = ''; S.crash.lastBetAt = now - 2000; }
+      }
+    }
+    autoCrashTick();
+    scheduleUI();
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* MINES                                                                    */
+  /* ----------------------------------------------------------------------- */
+  function minesRoundKey(m) {
+    var n = m && m.n != null ? String(m.n) : '';
+    var step = m && m.step != null ? String(m.step) : '';
+    if (n || step) return n + '|' + step;
+    return 'mines|' + (m && m.hash != null ? String(m.hash) : '0');
+  }
+  function minePicks(mine) {
+    return mine && Array.isArray(mine.picks) ? mine.picks.filter(function (x) { return Number.isInteger(x) && x >= 0 && x < 64; }) : [];
+  }
+  function mineBetKey(m) {
+    var mine = m && m.mine;
+    if (!mine) return '';
+    return [m.n != null ? m.n : '', m.step != null ? m.step : '', mine.tries != null ? mine.tries : '', mine.at != null ? mine.at : '', mine.bet != null ? mine.bet : ''].join('|');
+  }
+  function mineActive(mine) {
+    return !!mine && !(toNum(mine.out, 0) > 0) && !(toNum(mine.boom, 0) > 0);
+  }
+  function minesLeakForCurrent() {
+    var L = S.mines.leak;
+    if (!L || !L.key) return null;
+    if (L.key.indexOf(S.mines.roundKey + '|') !== 0) return null;
+    return L;
+  }
+  function minesSeedPending() {
+    var m = S.mines.msg;
+    if (!m || typeof m.seed !== 'string' || !m.seed) return false;
+    return S.mines.leakBusy && S.mines.leakFor.indexOf(S.mines.roundKey + '|') === 0;
+  }
+  function updateMinesLeak(m, roundKey) {
+    var seed = m && typeof m.seed === 'string' ? m.seed : '';
+    var hash = m && typeof m.hash === 'string' ? m.hash : '';
+    if (m.phase === 'over') {
+      if (S.mines.leakFor && S.mines.leakFor.indexOf(roundKey + '|') === 0) {
+        S.mines.leakFor = '';
+        S.mines.leakBusy = false;
+        S.mines.leak = null;
+      }
+      return;
+    }
+    // Если в очередном сообщении раунда seed/hash не пришли — не теряем уже найденную утечку.
+    if (!seed || !hash) return;
+    var key = roundKey + '|' + seed + '|' + hash;
+    if (S.mines.leakFor === key) return;
+    S.mines.leakFor = key;
+    S.mines.leakBusy = true;
+    S.mines.leak = null;
+    verifyMinesSeed(m, roundKey).then(function (leak) {
+      if (S.mines.leakFor !== key) return;
+      S.mines.leakBusy = false;
+      if (leak) {
+        var cur = S.mines.msg && minesRoundKey(S.mines.msg) === roundKey ? S.mines.msg : null;
+        if (!cur || cur.phase === 'over') return;
+        S.mines.leak = leak;
+        log('leak', 'MINES: seed раскрыт до конца раунда! Мин: ' + leak.mines + ', безопасных: ' + leak.safe.length);
+        autoMinesTick();
+      } else {
+        S.mines.leak = null;
+      }
+      scheduleUI();
+    })['catch'](function () {
+      if (S.mines.leakFor === key) { S.mines.leakBusy = false; S.mines.leak = null; scheduleUI(); }
+    });
+  }
+  function settleMines(m, key) {
+    if (!m || !m.mine || !key) return;
+    var bk = mineBetKey(m);
+    if (!bk || S.mines.settledKey === bk) return;
+    var mine = m.mine;
+    var out = toNum(mine.out, 0), boom = toNum(mine.boom, 0), bet = toNum(mine.bet, 0);
+    if (!(out > 0) && !(boom > 0)) return;
+    S.mines.settledKey = bk;
+    // Если один и тот же ключ ставки уже посчитан — не задваиваем (settledKey).
+    var net = out > 0 ? ((isNum(mine.paid) ? mine.paid : bet * out) - bet) : -bet;
+    var st = S.stats.mines;
+    st.bets++;
+    if (net > 0) st.wins++; else if (net < 0) st.losses++;
+    st.net += net;
+    st.picks += minePicks(mine).length;
+    S.mines.sessionNet += net;
+    S.mines.sessionRounds++;
+    log(net >= 0 ? 'win' : 'lose', 'MINES: ' + fmtMoney(net) + (out > 0 ? ' (кэшаут ' + fmtTarget(out) + 'x, пиков ' + minePicks(mine).length + ')' : ' (мина на шаге ' + (boom || '?') + ', пиков ' + minePicks(mine).length + ')'));
+    if (S.cfg.mines.autoBet && !S.mines.autoDisabled) {
+      var why = sessionLimitHit('mines', S.mines.sessionNet);
+      if (why) stopAuto('mines', why);
+    }
+    saveSoon();
+  }
+  function sendMinesCash(m, now, why) {
+    var key = mineBetKey(m);
+    if (S.mines.cashSentFor === key && now - S.mines.cashSentAt < 2500) return;
+    S.mines.cashSentFor = key;
+    S.mines.cashSentAt = now;
+    queueCmd('/mines cash', { ttl: 1500, source: 'mines' });
+    log('cmd', 'MINES: /mines cash (' + why + ')');
+  }
+  function randomIndex(n) {
+    try {
+      var a = new Uint32Array(1);
+      if (W.crypto && W.crypto.getRandomValues) { W.crypto.getRandomValues(a); return a[0] % n; }
+    } catch (e) { /* ignore */ }
+    return Math.floor(Math.random() * n);
+  }
+  function autoMinesTick() {
+    try {
+      var m = S.mines.msg;
+      if (!m) return;
+      var now = performance.now(), at = S.mines.at, phase = m.phase || 'none';
+      var mine = m.mine || null, active = mineActive(mine);
+      var leak = minesLeakForCurrent();
+      var bet = clamp(toInt(S.cfg.mines.bet, 100), 10, 100000);
+      var wantPicks = clamp(toInt(S.cfg.mines.pickTarget, 3), 1, 24);
+      var maxPicks = isNum(m.picks) ? clamp(Math.floor(m.picks), 1, 24) : 24;
+      var target = Math.min(wantPicks, maxPicks);
+      var left = null;
+      if (isNum(m.in)) left = m.in - (now - at);
+      else if (isNum(m.left)) left = m.left - (now - at);
+
+      // 1) Авто-ставка
+      if (S.cfg.mines.autoBet && !S.mines.autoDisabled && (phase === 'bets' || phase === 'pick') && !active) {
+        if (minesSeedPending()) { /* ждём проверки seed */ }
+        else if (now >= S.mines.betPendingUntil) {
+          if (left === null || left > 800) {
+            S.mines.betPendingUntil = now + 1500;
+            queueCmd('/mines bet ' + bet, { ttl: 2500, source: 'mines' });
+            log('cmd', 'MINES: /mines bet ' + bet + (leak ? ' [seed раскрыт]' : ''));
+            scheduleUI();
+            return;
+          }
+        }
+      }
+
+      if (!active || phase !== 'pick') return;
+      var K = minePicks(mine);
+      var bk = mineBetKey(m);
+      var board = typeof m.board === 'string' ? m.board : '';
+      if (K.length >= target) {
+        sendMinesCash(m, now, 'цель ' + target + ' пик(ов) достигнута');
+        scheduleUI();
+        return;
+      }
+      if (left !== null && left <= 600) return;
+      if (isNum(m.in) && m.in - (now - at) <= 600) return;
+      if (isNum(m.left) && m.left - (now - at) <= 600) return;
+      // Если пиков уже максимум, но цель больше — забираем.
+      if (K.length >= maxPicks) { sendMinesCash(m, now, 'лимит пиков ' + maxPicks); scheduleUI(); return; }
+      // Ждём проверки seed, чтобы не открыть случайную клетку вместо гарантированно безопасной.
+      if (minesSeedPending()) return;
+
+      var sig = bk + ':' + K.length + ':' + (m.mines != null ? m.mines : '');
+      if (S.mines.pickWait && S.mines.pickWait.sig === sig && now - S.mines.pickWait.at < 2000) return;
+      if (S.mines.badPickSig !== sig) { S.mines.badPickSig = ''; S.mines.badPickCells = []; }
+
+      var chosen = -1, i, cand = [];
+      if (leak && leak.key && leak.key.indexOf(S.mines.roundKey + '|') === 0) {
+        for (i = 0; i < leak.safe.length; i++) {
+          var c = leak.safe[i];
+          if (K.indexOf(c) >= 0) continue;
+          if (board.charAt(c) === 's' || board.charAt(c) === 'x' || board.charAt(c) === 'm') continue;
+          if (S.mines.badPickSig === sig && S.mines.badPickCells.indexOf(c) >= 0) continue;
+          chosen = c;
+          break;
+        }
+        if (chosen < 0) {
+          // Все известные безопасные клетки уже открыты/отклонены — кэшаут.
+          sendMinesCash(m, now, 'безопасные клетки по seed закончились');
+          scheduleUI();
+          return;
+        }
+      } else {
+        for (i = 0; i < 64; i++) {
+          var ch = board.length > i ? board.charAt(i) : '.';
+          if (ch !== '.') continue;
+          if (K.indexOf(i) >= 0) continue;
+          if (S.mines.badPickSig === sig && S.mines.badPickCells.indexOf(i) >= 0) continue;
+          cand.push(i);
+        }
+        if (!cand.length) {
+          sendMinesCash(m, now, 'нет закрытых клеток');
+          scheduleUI();
+          return;
+        }
+        chosen = cand[randomIndex(cand.length)];
+      }
+      S.mines.pickWait = { sig: sig, at: now, cell: chosen, leak: !!leak };
+      queueCmd('/mines pick ' + chosen, { ttl: 1800, source: 'mines' });
+      log('cmd', 'MINES: /mines pick ' + chosen + ' [' + String.fromCharCode(65 + (chosen % 8)) + (Math.floor(chosen / 8) + 1) + ']' + (leak ? ' (seed: безопасная)' : ''));
+      scheduleUI();
+    } catch (e) { log('error', 'autoMinesTick: ' + (e && e.message ? e.message : e)); }
+  }
+  function onMinesMessage(m) {
+    var now = performance.now(), at = now;
+    var prev = S.mines.msg, prevKey = S.mines.roundKey;
+    var roundKey = minesRoundKey(m);
+    S.lastRaw.mines = m;
+    if (roundKey !== prevKey) {
+      if (prev && prev.mine) settleMines(prev, mineBetKey(prev));
+      S.mines.roundKey = roundKey;
+      S.mines.pickWait = null;
+      S.mines.badPickSig = '';
+      S.mines.badPickCells = [];
+      S.mines.cashSentFor = '';
+      S.mines.cashSentAt = 0;
+      S.mines.err = '';
+      S.mines.lastErrKey = '';
+      S.mines.leak = null;
+      S.mines.leakFor = '';
+      S.mines.leakBusy = false;
+    }
+    S.mines.msg = m;
+    S.mines.at = at;
+    // Сброс защитных флагов при появлении новой активной ставки.
+    if (mineActive(m.mine)) {
+      S.mines.betErrors = 0;
+      if (S.mines.betPendingUntil && now > S.mines.betPendingUntil) S.mines.betPendingUntil = 0;
+      var ak = mineBetKey(m);
+      if (S.mines.activeKey !== ak) {
+        S.mines.activeKey = ak;
+        S.mines.badPickErrors = 0;
+        // Новая активная ставка с тем же ключом (если сервер не меняет tries/at) должна считаться заново.
+        if (S.mines.settledKey === ak) S.mines.settledKey = '';
+      }
+    } else if (m.mine) {
+      S.mines.activeKey = '';
+    }
+    updateMinesLeak(m, roundKey);
+    // Проверка честности истории (если сервер отдаёт seed в history).
+    var hist = Array.isArray(m.history) ? m.history : null;
+    if (hist) {
+      var i;
+      for (i = 0; i < hist.length && i < 20; i++) {
+        (function (e) {
+          if (!e || typeof e.seed !== 'string' || typeof e.hash !== 'string') return;
+          var k = String(e.n != null ? e.n : e.hash) + '|' + String(e.step != null ? e.step : '');
+          if (S.mines.verify[k]) return;
+          S.mines.verify[k] = 'pending';
+          sha256Hex(e.seed).then(function (h) {
+            if (!h) { delete S.mines.verify[k]; return; }
+            var ok = h === String(e.hash).toLowerCase();
+            S.mines.verify[k] = ok;
+            if (ok) S.stats.mines.verified++; else { S.stats.mines.bad++; log('warn', 'MINES: запись #' + k + ' не прошла проверку sha256(seed)'); }
+            saveSoon(); scheduleUI();
+          });
+        })(hist[i]);
+      }
+    }
+    if (m.mine) {
+      if (toNum(m.mine.out, 0) > 0 || toNum(m.mine.boom, 0) > 0) settleMines(m, mineBetKey(m));
+    }
+    if (typeof m.err === 'string' && m.err) {
+      var ek = roundKey + '|' + m.err;
+      if (S.mines.lastErrKey !== ek) {
+        S.mines.lastErrKey = ek;
+        S.mines.err = m.err;
+        log('warn', 'MINES: сервер: ' + m.err);
+      }
+      // Ошибка ставки (ставка не появилась) — считаем попытки.
+      if ((m.phase === 'bets' || m.phase === 'pick') && !mineActive(m.mine)) {
+        S.mines.betErrors++;
+        S.mines.betPendingUntil = now + 600;
+        if (S.mines.betErrors >= 3) stopAuto('mines', 'сервер 3 раза отклонил ставку');
+      }
+      // Ошибка пика — не долбим ту же клетку.
+      if (S.mines.pickWait && mineActive(m.mine)) {
+        var Kcur = minePicks(m.mine);
+        var sigcur = mineBetKey(m) + ':' + Kcur.length + ':' + (m.mines != null ? m.mines : '');
+        if (S.mines.pickWait.sig === sigcur) {
+          var pickWasLeak = !!S.mines.pickWait.leak;
+          var rejectedCell = S.mines.pickWait.cell;
+          if (S.mines.badPickSig !== sigcur) { S.mines.badPickSig = sigcur; S.mines.badPickCells = []; }
+          if (S.mines.badPickCells.indexOf(rejectedCell) < 0) S.mines.badPickCells.push(rejectedCell);
+          S.mines.pickWait = null;
+          if (pickWasLeak) {
+            S.mines.badPickErrors++;
+            if (S.mines.badPickErrors >= 4) {
+              // Если seed-предсказание стабильно отвергается сервером, прекращаем эксперименты с ним.
+              S.mines.leak = null;
+              log('warn', 'MINES: сервер отвергает клетки, предсказанные по seed — отключаю использование утечки');
+            }
+          }
+        }
+      }
+    }
+    autoMinesTick();
+    scheduleUI();
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* BLACKJACK                                                                */
+  /* ----------------------------------------------------------------------- */
+  var RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+  var SUITS = ['\u2660', '\u2665', '\u2666', '\u2663'];
+  function cardRank(c) { return ((c % 13) + 13) % 13; }
+  function cardValue(c) { var r = cardRank(c); return r === 0 ? 11 : (r >= 9 ? 10 : r + 1); }
+  function cardLabel(c) {
+    if (!Number.isInteger(c) || c < 0) return '\uD83C\uDCA0';
+    return RANKS[c % 13] + SUITS[Math.floor(c / 13) % 4];
+  }
+  function handValue(cards) {
+    var total = 0, aces = 0, i, v;
+    for (i = 0; i < cards.length; i++) {
+      if (!Number.isInteger(cards[i]) || cards[i] < 0) continue;
+      v = cardValue(cards[i]);
+      total += v;
+      if (v === 11) aces++;
+    }
+    while (total > 21 && aces > 0) { total -= 10; aces--; }
+    return { total: total, soft: aces > 0 && total <= 21 };
+  }
+  function dealerUpValue(m) {
+    var d = m && Array.isArray(m.d) ? m.d : [], i;
+    for (i = 0; i < d.length; i++) {
+      if (Number.isInteger(d[i]) && d[i] >= 0) return cardValue(d[i]);
+    }
+    return null;
+  }
+  // Базисная стратегия для 4-8 колод, double any two cards, без сплита/страховки/сдачи.
+  // S17 по умолчанию; при h17=true — поправки для дилера, берущего на мягкие 17.
+  function bjStrategy(cards, up, canDouble, h17) {
+    var hv = handValue(cards), total = hv.total, soft = hv.soft;
+    if (total > 21) return 'H';
+    if (soft) {
+      if (total >= 20) return 'S';
+      if (total === 19) {
+        if (h17 && up === 6) return canDouble ? 'D' : 'S';
+        return 'S';
+      }
+      if (total === 18) {
+        if (h17) {
+          if (up >= 2 && up <= 6) return canDouble ? 'D' : 'S';
+          if (up >= 7 && up <= 8) return 'S';
+          return 'H';
+        }
+        if (up === 2) return 'S';
+        if (up >= 3 && up <= 6) return canDouble ? 'D' : 'S';
+        if (up >= 7 && up <= 8) return 'S';
+        return 'H';
+      }
+      if (total === 17) return (canDouble && up >= 3 && up <= 6) ? 'D' : 'H';
+      if (total === 16) return (canDouble && up >= 4 && up <= 6) ? 'D' : 'H';
+      if (total === 15) return (canDouble && up >= 4 && up <= 6) ? 'D' : 'H';
+      if (total === 14) return (canDouble && up >= 5 && up <= 6) ? 'D' : 'H';
+      if (total === 13) return (canDouble && up >= 5 && up <= 6) ? 'D' : 'H';
+      return 'H';
+    }
+    if (total >= 17) return 'S';
+    if (total >= 13) return up <= 6 ? 'S' : 'H';
+    if (total === 12) return (up >= 4 && up <= 6) ? 'S' : 'H';
+    if (total === 11) {
+      if (up === 11) return (canDouble && h17) ? 'D' : 'H';
+      return canDouble ? 'D' : 'H';
+    }
+    if (total === 10) return (canDouble && up >= 2 && up <= 9) ? 'D' : 'H';
+    if (total === 9) return (canDouble && up >= 3 && up <= 6) ? 'D' : 'H';
+    return 'H';
+  }
+  function bjDecisionName(d) { return d === 'H' ? 'HIT' : (d === 'S' ? 'STAND' : 'DOUBLE'); }
+  function bjDealerLabel(m, phase) {
+    var d = m && Array.isArray(m.d) ? m.d : [], i, vis = [], any = false;
+    for (i = 0; i < d.length; i++) {
+      if (Number.isInteger(d[i]) && d[i] >= 0) { vis.push(cardLabel(d[i])); any = true; }
+    }
+    if (phase === 'over') {
+      var all = [], total = 0;
+      for (i = 0; i < d.length; i++) { all.push(cardLabel(d[i])); if (Number.isInteger(d[i]) && d[i] >= 0) total += 0; }
+      var hv = handValue(d.filter(function (c) { return Number.isInteger(c) && c >= 0; }));
+      return (all.length ? all.join(' ') : '—') + (isNum(m.dt) ? ' = ' + m.dt : (all.length ? ' = ' + hv.total : ''));
+    }
+    if (!any) return '—';
+    return vis.join(' ') + (phase === 'play' ? ' + ?' : '');
+  }
+  function bjOwnSeat(m) {
+    var me = toInt(m && m.me, -1);
+    if (me < 0 || !m || !Array.isArray(m.seats)) return null;
+    return m.seats[me] || null;
+  }
+  function bjActiveTurn(m, seat) {
+    return !!seat && m.ph === 'play' && toInt(m.turn, -1) === toInt(m.me, -1) && !!seat.dealt && !seat.done;
+  }
+  function bjTrueCount() {
+    var decks = clamp(toInt(S.cfg.bj.decks, 6), 1, 8);
+    var remaining = Math.max(0.5, decks - S.bj.cardsSeen / 52);
+    return S.bj.runningCount / remaining;
+  }
+  function bjCountDelta(card) {
+    var r = cardRank(card);
+    if (r === 0 || r >= 9) return -1; // A, 10, J, Q, K
+    if (r >= 1 && r <= 5) return 1;   // 2..6
+    return 0;                          // 7,8,9
+  }
+  function trackBjCount(m) {
+    if (!m || m.ph !== 'over' || !Array.isArray(m.seats)) return;
+    var key = [m.round != null ? m.round : '', Array.isArray(m.d) ? m.d.join(',') : ''].join('|');
+    var i, j;
+    for (i = 0; i < m.seats.length; i++) {
+      var s = m.seats[i];
+      if (!s) continue;
+      key += '|' + (s.id != null ? s.id : i) + ':' + (Array.isArray(s.p) ? s.p.join(',') : '');
+    }
+    if (S.bj.lastCountedKey === key) return;
+    S.bj.lastCountedKey = key;
+    var cards = [];
+    if (Array.isArray(m.d)) cards = cards.concat(m.d);
+    for (i = 0; i < m.seats.length; i++) {
+      if (m.seats[i] && Array.isArray(m.seats[i].p)) cards = cards.concat(m.seats[i].p);
+    }
+    var seenNow = 0;
+    for (j = 0; j < cards.length; j++) {
+      if (Number.isInteger(cards[j]) && cards[j] >= 0) {
+        S.bj.runningCount += bjCountDelta(cards[j]);
+        S.bj.cardsSeen++;
+        seenNow++;
+      }
+    }
+    if (seenNow > 0) log('info', 'BJ: учтено карт за раунд #' + (m.round != null ? m.round : '?') + ': ' + seenNow + ' · RC ' + (S.bj.runningCount >= 0 ? '+' : '') + S.bj.runningCount);
+  }
+  function settleBj(m) {
+    if (!m || m.ph !== 'over') return;
+    var seat = bjOwnSeat(m);
+    if (!seat || !seat.dealt || !seat.r) return;
+    var cards = Array.isArray(seat.p) ? seat.p : [];
+    var key = [m.round != null ? m.round : '', toInt(m.me, -1), seat.r, isNum(seat.paid) ? seat.paid : '', cards.join(',')].join('|');
+    if (S.bj.settledKey === key) return;
+    S.bj.settledKey = key;
+    var bet = toNum(seat.bet, 0);
+    var r = String(seat.r);
+    var paid;
+    if (isNum(seat.paid)) paid = seat.paid;
+    else if (r === 'blackjack') paid = bet * 2.5;
+    else if (r === 'win' || r === 'dealerBust') paid = bet * 2;
+    else if (r === 'push') paid = bet;
+    else paid = 0;
+    var net = paid - bet;
+    var st = S.stats.bj;
+    st.hands++;
+    if (r === 'blackjack') st.blackjacks++;
+    if (r === 'blackjack' || r === 'win' || r === 'dealerBust') st.wins++;
+    else if (r === 'push') st.pushes++;
+    else st.losses++;
+    st.net += net;
+    S.bj.sessionNet += net;
+    S.bj.sessionHands++;
+    var names = { blackjack: 'BLACKJACK', win: 'WIN', dealerBust: 'WIN (дилер перебрал)', push: 'PUSH', bust: 'BUST', lose: 'LOSE' };
+    log(net > 0 ? 'win' : (net < 0 ? 'lose' : 'info'), 'BJ #' + (m.round != null ? m.round : '?') + ': ' + (names[r] || r) + ' ' + fmtMoney(net) + ' · ' + cards.map(cardLabel).join(' ') + ' = ' + handValue(cards).total);
+    if ((S.cfg.bj.autoPlay || S.cfg.bj.autoBet) && !S.bj.autoDisabled) {
+      var why = sessionLimitHit('bj', S.bj.sessionNet);
+      if (why) stopAuto('bj', why);
+    }
+    saveSoon();
+  }
+  function bjAdviceFor(m, seat) {
+    if (!m || !seat || m.ph !== 'play') return '';
+    if (!bjActiveTurn(m, seat)) return '';
+    var cards = (Array.isArray(seat.p) ? seat.p : []).filter(function (c) { return Number.isInteger(c) && c >= 0; });
+    if (cards.length < 2) return '';
+    var up = dealerUpValue(m);
+    if (up == null) return '';
+    var cash = isNum(m.cash) ? m.cash : Infinity;
+    var bet = toNum(seat.bet, 0);
+    var canDouble = cards.length === 2 && cash + 1e-9 >= bet;
+    return bjStrategy(cards, up, canDouble, !!S.cfg.bj.h17);
+  }
+  function autoBjPlay(m, now) {
+    if (!S.cfg.bj.autoPlay || S.bj.autoDisabled) return;
+    if (!m || m.ph !== 'play') return;
+    var seat = bjOwnSeat(m);
+    if (!seat || !bjActiveTurn(m, seat)) return;
+    var cards = (Array.isArray(seat.p) ? seat.p : []).filter(function (c) { return Number.isInteger(c) && c >= 0; });
+    if (cards.length < 2) return;
+    var up = dealerUpValue(m);
+    if (up == null) return;
+    var cash = isNum(m.cash) ? m.cash : Infinity;
+    var bet = toNum(seat.bet, 0);
+    var canDouble = cards.length === 2 && cash + 1e-9 >= bet;
+    var baseKey = [m.round != null ? m.round : '', toInt(m.me, -1), cards.join(',')].join('|');
+    var d = bjStrategy(cards, up, canDouble, !!S.cfg.bj.h17);
+    if (d === 'D' && S.bj.doubleTriedKey === baseKey) d = bjStrategy(cards, up, false, !!S.cfg.bj.h17);
+    var fullKey = baseKey + '|' + d;
+    if (S.bj.lastSentKey === fullKey && now - S.bj.lastSentAt < 2300) return;
+    S.bj.lastSentKey = fullKey;
+    S.bj.lastSentAt = now;
+    var cmdName = d === 'H' ? 'hit' : (d === 'S' ? 'stand' : 'double');
+    S.bj.lastDecision = cmdName;
+    if (d === 'D') S.bj.doubleTriedKey = baseKey;
+    queueCmd('/bj ' + cmdName, { ttl: 2500, source: 'bj' });
+    log('cmd', 'BJ: /bj ' + cmdName + ' · ' + cards.map(cardLabel).join(' ') + ' (' + handValue(cards).total + (handValue(cards).soft ? ' soft' : '') + ') vs ' + RANKS[up === 11 ? 0 : up - 1]);
+  }
+  function autoBjBet(m, now) {
+    if (!S.cfg.bj.autoBet || S.bj.autoDisabled) return;
+    if (!m || m.ph !== 'bet') return;
+    var seat = bjOwnSeat(m);
+    if (!seat || seat.gone) return;
+    if (toNum(seat.bet, 0) > 0) { S.bj.betErrors = 0; return; }
+    if (isNum(m.left)) {
+      var left = m.left - (now - S.bj.at);
+      if (left < 900) return;
+    }
+    var key = [m.round != null ? m.round : '', toInt(m.me, -1), seat.bet != null ? seat.bet : 0].join('|');
+    if (S.bj.lastBetKey === key && now - S.bj.lastBetAt < 2600) return;
+    var base = clamp(toInt(S.cfg.bj.bet, 100), 10, 100000);
+    var bet = base;
+    if (S.cfg.bj.countBet) {
+      var tc = bjTrueCount();
+      var units = tc >= 4 ? 6 : (tc >= 3 ? 4 : (tc >= 2 ? 2 : 1));
+      bet = base * units;
+    }
+    if (isNum(m.cash)) {
+      if (m.cash < 10) { stopAuto('bj', 'недостаточно средств для ставки'); return; }
+      bet = Math.min(bet, Math.floor(m.cash / 10) * 10);
+    }
+    bet = clamp(bet, 10, 100000);
+    S.bj.lastBetKey = key;
+    S.bj.lastBetAt = now;
+    queueCmd('/bj bet ' + bet, { ttl: 2500, source: 'bj' });
+    log('cmd', 'BJ: /bj bet ' + bet + (S.cfg.bj.countBet ? ' (TC ' + (tc >= 0 ? '+' : '') + tc.toFixed(1) + ')' : ''));
+  }
+  function onBjMessage(m) {
+    var now = performance.now();
+    S.lastRaw.bj = m;
+    if (typeof m.err === 'string' && m.err) {
+      var ek = String(m.round != null ? m.round : '') + '|' + m.err;
+      if (S.bj.lastErrKey !== ek) {
+        S.bj.lastErrKey = ek;
+        S.bj.err = m.err;
+        log('warn', 'BJ: сервер: ' + m.err);
+      }
+      // Если сервер отверг double — сразу (в этом же сообщении) сыграем hit/stand без удвоения.
+      if (S.bj.lastDecision === 'double' && S.bj.doubleTriedKey) {
+        var seatNow = Array.isArray(m.seats) ? bjOwnSeat(m) : null;
+        if (seatNow && m.ph === 'play' && bjActiveTurn(m, seatNow)) {
+          S.bj.lastSentKey = '';
+          S.bj.lastSentAt = 0;
+          S.bj.lastDecision = '';
+        }
+      }
+      var sErr = Array.isArray(m.seats) ? bjOwnSeat(m) : null;
+      if (m.ph === 'bet' && sErr && !(toNum(sErr.bet, 0) > 0)) {
+        S.bj.betErrors++;
+        if (S.bj.betErrors >= 3) stopAuto('bj', 'сервер 3 раза отклонил ставку');
+        else S.bj.lastBetAt = now - 2100;
+      }
+    }
+    if (!Array.isArray(m.seats)) { scheduleUI(); return; }
+    S.bj.msg = m;
+    S.bj.at = now;
+    var seat = bjOwnSeat(m);
+    S.bj.advice = seat ? bjAdviceFor(m, seat) : '';
+    trackBjCount(m);
+    settleBj(m);
+    autoBjBet(m, now);
+    autoBjPlay(m, now);
+    scheduleUI();
+  }
+  function resetBjShoe() {
+    S.bj.runningCount = 0;
+    S.bj.cardsSeen = 0;
+    S.bj.lastCountedKey = '';
+    log('info', 'BJ: счёт карт сброшен');
+    scheduleUI();
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Сессии / лимиты                                                          */
+  /* ----------------------------------------------------------------------- */
+  var LABELS = { bj: 'BJ', crash: 'CRASH', mines: 'MINES' };
+  function sessionLimitHit(kind, net) {
+    var c = S.cfg[kind] || {};
+    var sl = toNum(c.stopLoss, 0), tp = toNum(c.takeProfit, 0);
+    if (sl > 0 && net <= -sl) return 'stop-loss ' + fmtMoney(-sl);
+    if (tp > 0 && net >= tp) return 'take-profit ' + fmtMoney(tp);
+    return '';
+  }
+  function stopAuto(kind, why) {
+    S[kind].autoDisabled = true;
+    if (kind === 'bj') S.cfg.bj.autoPlay = false;
+    if (S.cfg[kind]) S.cfg[kind].autoBet = false;
+    log('warn', (LABELS[kind] || kind) + ': ' + why + ' — авто остановлено (сессия ' + fmtMoney(S[kind].sessionNet) + ')');
+    saveSoon();
+    syncCfgInputs();
+    scheduleUI();
+  }
+  function resetSession(kind) {
+    if (kind === 'bj') {
+      S.bj.sessionNet = 0; S.bj.sessionHands = 0; S.bj.autoDisabled = false;
+      S.bj.lastSentKey = ''; S.bj.lastSentAt = 0; S.bj.doubleTriedKey = '';
+      S.bj.lastBetKey = ''; S.bj.lastBetAt = 0; S.bj.betErrors = 0; S.bj.err = '';
+    } else if (kind === 'crash') {
+      S.crash.sessionNet = 0; S.crash.sessionRounds = 0; S.crash.autoDisabled = false;
+      S.crash.lastBetKey = ''; S.crash.lastBetAt = 0; S.crash.betErrors = 0; S.crash.err = ''; S.crash.cashSentKey = '';
+    } else if (kind === 'mines') {
+      S.mines.sessionNet = 0; S.mines.sessionRounds = 0; S.mines.autoDisabled = false;
+      S.mines.betPendingUntil = 0; S.mines.betErrors = 0; S.mines.badPickErrors = 0; S.mines.err = '';
+      S.mines.pickWait = null; S.mines.badPickSig = ''; S.mines.badPickCells = []; S.mines.activeKey = ''; S.mines.cashSentFor = '';
+    }
+    log('info', (LABELS[kind] || kind) + ': сессия сброшена');
+    scheduleUI();
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* UI                                                                       */
+  /* ----------------------------------------------------------------------- */
+  var ui = null;
+  var uiScheduled = false;
+  var uiLastAt = 0;
+  var PANEL_CSS = [
+    ':host{all:initial;}',
+    '*{box-sizing:border-box;font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;}',
+    'button,input{font-family:inherit;}',
+    '#fab{position:fixed;right:14px;bottom:14px;z-index:2147483646;pointer-events:auto;display:flex;align-items:center;gap:7px;',
+    '  background:linear-gradient(145deg,rgba(30,20,48,.94),rgba(12,10,18,.96));color:#f3e8ff;border:1px solid rgba(192,132,252,.55);',
+    '  border-radius:999px;padding:9px 14px;font-size:13px;font-weight:800;letter-spacing:.03em;cursor:pointer;',
+    '  box-shadow:0 8px 28px rgba(0,0,0,.55),0 0 0 1px rgba(168,85,247,.15) inset;user-select:none;white-space:nowrap;}',
+    '#fab:hover{border-color:rgba(216,180,254,.95);box-shadow:0 8px 30px rgba(168,85,247,.35);}',
+    '#fab .suit{color:#facc15;font-size:15px;}',
+    '#panel{position:fixed;right:14px;bottom:64px;z-index:2147483646;pointer-events:auto;width:366px;max-width:calc(100vw - 16px);',
+    '  max-height:min(82vh,760px);display:flex;flex-direction:column;color:#ede9fe;background:linear-gradient(150deg,rgba(24,17,38,.97),rgba(9,8,14,.98));',
+    '  border:1px solid rgba(168,85,247,.34);border-radius:16px;box-shadow:0 22px 60px rgba(0,0,0,.65),0 0 0 1px rgba(255,255,255,.04) inset;overflow:hidden;}',
+    '#panel[hidden]{display:none!important;}',
+    '.hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:9px 10px 8px 12px;cursor:grab;touch-action:none;',
+    '  background:linear-gradient(90deg,rgba(88,28,135,.55),rgba(24,17,38,.2));border-bottom:1px solid rgba(168,85,247,.22);user-select:none;}',
+    '.hdr:active{cursor:grabbing;}',
+    '.brand{display:flex;align-items:center;gap:7px;font-weight:900;font-size:12.5px;letter-spacing:.08em;color:#f3e8ff;text-shadow:0 0 12px rgba(168,85,247,.55);white-space:nowrap;}',
+    '.brand .sub{font-weight:600;font-size:9.5px;letter-spacing:.04em;color:#a78bfa;opacity:.9;}',
+    '.dot{width:8px;height:8px;border-radius:50%;background:#52525b;box-shadow:0 0 0 2px rgba(255,255,255,.06);flex:0 0 auto;}',
+    '.dot.on{background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.9);}',
+    '.hbtns{display:flex;gap:5px;}',
+    '.hbtns button{width:24px;height:24px;border-radius:8px;border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.04);color:#d8b4fe;font-size:14px;line-height:1;cursor:pointer;padding:0;}',
+    '.hbtns button:hover{background:rgba(168,85,247,.22);border-color:rgba(192,132,252,.5);}',
+    '.tabs{display:flex;gap:4px;padding:7px 8px 6px;border-bottom:1px solid rgba(255,255,255,.06);background:rgba(0,0,0,.18);}',
+    '.tab{flex:1;padding:6px 4px;border-radius:8px;border:1px solid transparent;background:transparent;color:#a1a1aa;font-size:11.5px;font-weight:800;letter-spacing:.04em;cursor:pointer;}',
+    '.tab:hover{color:#e9d5ff;background:rgba(168,85,247,.1);}',
+    '.tab.active{background:rgba(168,85,247,.22);color:#f3e8ff;border-color:rgba(192,132,252,.38);}',
+    '.body{padding:9px 10px 10px;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:rgba(168,85,247,.4) transparent;}',
+    '.body::-webkit-scrollbar{width:6px;}.body::-webkit-scrollbar-thumb{background:rgba(168,85,247,.4);border-radius:999px;}',
+    'section[data-pane]{display:none;}section[data-pane].active{display:block;}',
+    '.status{padding:7px 9px;border-radius:10px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.06);font-size:11.5px;line-height:1.35;color:#ddd6fe;margin-bottom:7px;word-break:break-word;}',
+    '.status.warn{border-color:rgba(251,191,36,.35);background:rgba(120,53,15,.22);color:#fde68a;}',
+    '.kv{display:flex;align-items:baseline;justify-content:space-between;gap:8px;padding:3px 1px;font-size:11.5px;border-bottom:1px dashed rgba(255,255,255,.055);}',
+    '.kv span{color:#a1a1aa;flex:0 0 auto;}.kv b{font-weight:700;color:#f5f3ff;text-align:right;word-break:break-word;}',
+    '.kv b.good{color:#86efac;}.kv b.bad{color:#fca5a5;}.kv b.warn{color:#fde68a;}.kv b.accent{color:#d8b4fe;}',
+    '.note{font-size:10.5px;line-height:1.4;color:#8b8b9a;margin:6px 0 7px;}',
+    '.row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 8px;margin:6px 0;}',
+    '.chk{display:flex;align-items:center;gap:6px;font-size:11.5px;color:#e9d5ff;cursor:pointer;user-select:none;}',
+    '.chk input{accent-color:#a855f7;width:14px;height:14px;margin:0;cursor:pointer;}',
+    '.lbl{display:flex;align-items:center;gap:5px;font-size:11px;color:#b4b4c4;white-space:nowrap;}',
+    '.num{width:72px;background:rgba(0,0,0,.35);border:1px solid rgba(168,85,247,.28);border-radius:7px;color:#f5f3ff;font-size:11.5px;padding:4px 6px;outline:none;font-variant-numeric:tabular-nums;}',
+    '.num:focus{border-color:rgba(216,180,254,.8);box-shadow:0 0 0 2px rgba(168,85,247,.18);}',
+    '.num.small{width:48px;}',
+    '.btn{border:1px solid rgba(168,85,247,.32);background:rgba(168,85,247,.12);color:#e9d5ff;border-radius:8px;padding:5px 9px;font-size:11px;font-weight:700;cursor:pointer;}',
+    '.btn:hover{background:rgba(168,85,247,.24);border-color:rgba(192,132,252,.55);}',
+    '.stats{padding:7px 9px;border-radius:10px;background:rgba(0,0,0,.22);border:1px solid rgba(255,255,255,.05);font-size:11px;line-height:1.55;color:#c4b5fd;margin-top:7px;font-variant-numeric:tabular-nums;}',
+    '.stats b{color:#f5f3ff;}.stats .pos{color:#86efac;}.stats .neg{color:#fca5a5;}',
+    '.hist{margin-top:6px;font-size:10.5px;color:#a1a1aa;line-height:1.45;word-break:break-word;}',
+    '.hist .ok{color:#86efac;}.hist .bad{color:#fca5a5;}',
+    '.board{display:grid;grid-template-columns:repeat(8,1fr);gap:3px;width:156px;margin:6px auto 7px;padding:6px;border-radius:10px;background:rgba(0,0,0,.3);border:1px solid rgba(255,255,255,.06);}',
+    '.cell{aspect-ratio:1/1;border-radius:4px;background:#27272f;border:1px solid rgba(255,255,255,.06);display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:800;color:#71717a;line-height:1;}',
+    '.cell.s{background:rgba(34,197,94,.35);border-color:rgba(134,239,172,.55);color:#bbf7d0;}',
+    '.cell.m,.cell.x{background:rgba(239,68,68,.42);border-color:rgba(252,165,165,.65);color:#fecaca;}',
+    '.cell.ps{background:rgba(45,212,191,.22);border-color:rgba(94,234,212,.65);color:#99f6e4;}',
+    '.cell.pm{background:rgba(244,63,94,.22);border:1px dashed rgba(251,113,133,.7);}',
+    '.cell.picked{box-shadow:0 0 0 1px rgba(250,204,21,.7) inset;}',
+    '.log{margin-top:7px;height:170px;overflow-y:auto;padding:6px 7px;border-radius:10px;background:rgba(0,0,0,.32);border:1px solid rgba(255,255,255,.05);font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:10px;line-height:1.5;color:#a1a1aa;word-break:break-word;scrollbar-width:thin;}',
+    '.log div{white-space:normal;}.log .t{color:#6b7280;margin-right:5px;}',
+    '.log .cmd{color:#c4b5fd;}.log .leak{color:#fde047;font-weight:700;}.log .warn{color:#fbbf24;}.log .error{color:#fca5a5;}.log .win{color:#86efac;}.log .lose{color:#fca5a5;}',
+    '.badge{display:inline-block;padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:800;letter-spacing:.04em;background:rgba(168,85,247,.2);color:#e9d5ff;border:1px solid rgba(168,85,247,.25);}',
+    '.exp{font-size:10px;color:#71717a;line-height:1.4;margin-top:5px;}'
+  ].join('\n');
+
+  function panelHTML() {
+    return [
+      '<style>' + PANEL_CSS + '</style>',
+      '<button id="fab" type="button" title="Casino Helper (Alt+C)"><span class="suit">\u2660</span><span>Casino</span></button>',
+      '<div id="panel" hidden>',
+      '  <div class="hdr" id="hdr">',
+      '    <div class="brand"><span class="dot" id="wsDot"></span><span>DIZZY CASINO</span><span class="sub">v' + VERSION + '</span></div>',
+      '    <div class="hbtns"><button id="btnMin" type="button" title="Свернуть/развернуть">\u2013</button><button id="btnClose" type="button" title="Закрыть">\u00d7</button></div>',
+      '  </div>',
+      '  <div class="tabs" id="tabs">',
+      '    <button type="button" class="tab" data-tab="bj">BJ</button>',
+      '    <button type="button" class="tab" data-tab="crash">Crash</button>',
+      '    <button type="button" class="tab" data-tab="mines">Mines</button>',
+      '    <button type="button" class="tab" data-tab="diag">Статистика</button>',
+      '  </div>',
+      '  <div class="body" id="body">',
+      '    <section data-pane="bj">',
+      '      <div class="status" id="bjStatus">Ожидание стола…</div>',
+      '      <div class="kv"><span>Моя рука</span><b id="bjHand">—</b></div>',
+      '      <div class="kv"><span>Дилер</span><b id="bjDealer">—</b></div>',
+      '      <div class="kv"><span>Стратегия</span><b id="bjAdvice" class="accent">—</b></div>',
+      '      <div class="kv"><span>Hi-Lo счёт</span><b id="bjCount">RC 0 · TC 0.0 · 0 карт</b></div>',
+      '      <div class="row"><label class="chk"><input type="checkbox" data-cfg="bj.autoPlay" data-reset="bj"> Авто-игра по базисной стратегии</label></div>',
+      '      <div class="row"><label class="chk"><input type="checkbox" data-cfg="bj.autoBet" data-reset="bj"> Авто-ставка</label><label class="lbl">Ставка <input class="num" type="number" min="10" max="100000" step="10" data-cfg="bj.bet" data-type="int"></label></div>',
+      '      <div class="row"><label class="chk"><input type="checkbox" data-cfg="bj.h17"> Дилер берёт на мягкие 17 (H17)</label></div>',
+      '      <div class="row"><label class="chk"><input type="checkbox" data-cfg="bj.countBet"> Ставка по счёту <span class="badge">эксперим.</span></label><label class="lbl">Колод <input class="num small" type="number" min="1" max="8" step="1" data-cfg="bj.decks" data-type="int"></label></div>',
+      '      <div class="row"><label class="lbl">Стоп-лосс <input class="num" type="number" min="0" step="50" data-cfg="bj.stopLoss" data-type="int"></label><label class="lbl">Тейк-профит <input class="num" type="number" min="0" step="50" data-cfg="bj.takeProfit" data-type="int"></label></div>',
+      '      <div class="row"><button class="btn" id="bjResetShoe" type="button">Сбросить счёт</button><button class="btn" id="bjResetSession" type="button">Сброс сессии</button></div>',
+      '      <div class="stats" id="bjStats">—</div>',
+      '      <div class="note">Сплита и страховки в этой игре нет. Базисная стратегия минимизирует ошибки игрока, но не меняет RNG сервера. Счёт карт имеет смысл только если сервер использует один долгий шуз: сбрасывайте счёт вручную после перетасовки. Стоп-лосс/тейк-профит считаются в деньгах от начала сессии (обнуляются при включении авто и кнопкой «Сброс сессии»).</div>',
+      '    </section>',
+      '    <section data-pane="crash">',
+      '      <div class="status" id="crStatus">Ожидание стола…</div>',
+      '      <div class="kv"><span>Раунд</span><b id="crRound">—</b></div>',
+      '      <div class="kv"><span>Live / цель</span><b id="crLive">—</b></div>',
+      '      <div class="kv"><span>Моя ставка</span><b id="crMine">—</b></div>',
+      '      <div class="kv"><span>Seed leak</span><b id="crLeak">не обнаружен</b></div>',
+      '      <div class="row"><label class="chk"><input type="checkbox" data-cfg="crash.autoBet" data-reset="crash"> Авто-ставка</label><label class="lbl">Ставка <input class="num" type="number" min="10" max="100000" step="10" data-cfg="crash.bet" data-type="int"></label></div>',
+      '      <div class="row"><label class="lbl">Кэшаут x <input class="num" type="number" min="1.01" max="999" step="0.05" data-cfg="crash.target" data-type="float"></label><label class="chk"><input type="checkbox" data-cfg="crash.serverAuto"> Серверный авто-кэшаут</label></div>',
+      '      <div class="row"><label class="lbl">Стоп-лосс <input class="num" type="number" min="0" step="50" data-cfg="crash.stopLoss" data-type="int"></label><label class="lbl">Тейк-профит <input class="num" type="number" min="0" step="50" data-cfg="crash.takeProfit" data-type="int"></label></div>',
+      '      <div class="row"><button class="btn" id="crResetSession" type="button">Сброс сессии</button></div>',
+      '      <div class="stats" id="crStats">—</div>',
+      '      <div class="hist" id="crHist">—</div>',
+      '      <div class="note">Серверный авто-кэшаут отправляет <b>/crash bet сумма цель</b> — сервер сам забирает выигрыш. Если выключить, помощник пошлёт <b>/crash cash</b> при достижении цели (но выше риск не успеть из-за задержки). Модуль проверяет историю раундов (sha256) и автоматически ищет утечку seed текущего раунда: если сервер её пришлёт, ставка делается только когда предсказанный crash выше безопасной цели. Обычно seed не раскрывается до конца раунда — тогда чуда не происходит.</div>',
+      '    </section>',
+      '    <section data-pane="mines">',
+      '      <div class="status" id="mnStatus">Ожидание стола…</div>',
+      '      <div class="kv"><span>Раунд</span><b id="mnRound">—</b></div>',
+      '      <div class="kv"><span>Мои пики</span><b id="mnPicks">—</b></div>',
+      '      <div class="kv"><span>Seed leak</span><b id="mnLeak">не обнаружен</b></div>',
+      '      <div class="board" id="mnBoard"></div>',
+      '      <div class="row"><label class="chk"><input type="checkbox" data-cfg="mines.autoBet" data-reset="mines"> Авто-ставка</label><label class="lbl">Ставка <input class="num" type="number" min="10" max="100000" step="10" data-cfg="mines.bet" data-type="int"></label></div>',
+      '      <div class="row"><label class="lbl">Забрать после <input class="num small" type="number" min="1" max="24" step="1" data-cfg="mines.pickTarget" data-type="int"> пиков</label></div>',
+      '      <div class="row"><label class="lbl">Стоп-лосс <input class="num" type="number" min="0" step="50" data-cfg="mines.stopLoss" data-type="int"></label><label class="lbl">Тейк-профит <input class="num" type="number" min="0" step="50" data-cfg="mines.takeProfit" data-type="int"></label></div>',
+      '      <div class="row"><button class="btn" id="mnResetSession" type="button">Сброс сессии</button></div>',
+      '      <div class="stats" id="mnStats">—</div>',
+      '      <div class="note">Без утечки seed клетки выбираются случайно (шахты расставляет сервер, предсказать их нельзя), а помощник лишь дисциплинированно забирает выигрыш после N пиков. Если сервер пришлёт seed до конца раунда, помощник проверит его, вычислит безопасные клетки и будет открывать только их. Авто-кэшаут отправляет <b>/mines cash</b> в фазе pick.</div>',
+      '    </section>',
+      '    <section data-pane="diag">',
+      '      <div class="stats" id="allStats">—</div>',
+      '      <div class="row"><button class="btn" id="btnCopyDiag" type="button">Копировать диагностику</button><button class="btn" id="btnResetAll" type="button">Сбросить всю статистику</button></div>',
+      '      <div class="log" id="logBox"></div>',
+      '      <div class="note">Серверный RNG не взломать: модуль не подменяет результаты и не обещает гарантированный выигрыш. Он автоматизирует базисную стратегию, авто-кэшаут, лимиты сессии, проверку честности и использование возможных утечек seed. Играй ответственно: виртуальная валюта всё равно имеет ценность твоего времени.</div>',
+      '    </section>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+  }
+
+  function q(sel) { return ui && ui.shadow ? ui.shadow.querySelector(sel) : null; }
+  function qa(sel) { return ui && ui.shadow ? Array.prototype.slice.call(ui.shadow.querySelectorAll(sel)) : []; }
+  function setText(sel, text) { var el = q(sel); if (el && el.textContent !== text) el.textContent = text; }
+  function setClass(sel, cls, on) { var el = q(sel); if (el) { if (on) el.classList.add(cls); else el.classList.remove(cls); } }
+
+  function mountUI() {
+    if (ui || W.__wmCasinoTest) return;
+    if (!document || !document.documentElement) return;
+    try {
+      var host = document.createElement('div');
+      host.id = 'wm-casino-root';
+      host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483646;pointer-events:none;';
+      var shadow = host.attachShadow ? host.attachShadow({ mode: 'open' }) : host;
+      shadow.innerHTML = panelHTML();
+      document.documentElement.appendChild(host);
+      ui = { host: host, shadow: shadow, panel: shadow.querySelector('#panel'), hdr: shadow.querySelector('#hdr') };
+      // 64 клетки поля Mines
+      var board = shadow.querySelector('#mnBoard');
+      var i;
+      for (i = 0; i < 64; i++) {
+        var c = document.createElement('div');
+        c.className = 'cell';
+        c.setAttribute('data-i', String(i));
+        c.title = String.fromCharCode(65 + (i % 8)) + (Math.floor(i / 8) + 1);
+        board.appendChild(c);
+      }
+      bindUI();
+      applyUiState();
+      updateUI();
+    } catch (e) {
+      try { console.log('[CASINO] UI mount error', e); } catch (e2) { /* ignore */ }
+    }
+  }
+
+  function clampCfgValue(path, v) {
+    if (path === 'bj.bet' || path === 'crash.bet' || path === 'mines.bet') return clamp(toInt(v, 100), 10, 100000);
+    if (path === 'crash.target') return round2(clamp(toNum(v, 2), 1.01, 999));
+    if (path === 'mines.pickTarget') return clamp(toInt(v, 3), 1, 24);
+    if (path === 'bj.decks') return clamp(toInt(v, 6), 1, 8);
+    if (/\.(stopLoss|takeProfit)$/.test(path)) return Math.max(0, Math.round(toNum(v, 0)));
+    return v;
+  }
+  function bindUI() {
+    var sh = ui.shadow;
+    sh.querySelector('#fab').addEventListener('click', function () {
+      S.cfg.ui.open = !S.cfg.ui.open;
+      S.cfg.ui.collapsed = false;
+      applyUiState(); saveSoon();
+    });
+    sh.querySelector('#btnClose').addEventListener('click', function () {
+      S.cfg.ui.open = false; applyUiState(); saveSoon();
+    });
+    sh.querySelector('#btnMin').addEventListener('click', function () {
+      S.cfg.ui.collapsed = !S.cfg.ui.collapsed; applyUiState(); saveSoon();
+    });
+    qa('.tab').forEach(function (btn) {
+      btn.addEventListener('click', function () { setTab(btn.getAttribute('data-tab')); });
+    });
+    qa('[data-cfg]').forEach(function (el) {
+      var path = el.getAttribute('data-cfg');
+      var type = el.getAttribute('data-type') || (el.type === 'checkbox' ? 'bool' : 'float');
+      function applyInput() {
+        var v = getPath(S.cfg, path);
+        if (el.type === 'checkbox') el.checked = !!v;
+        else if (!ui || ui.shadow.activeElement !== el) el.value = v;
+      }
+      applyInput();
+      el.addEventListener('input', function () {
+        var nv;
+        if (el.type === 'checkbox') nv = !!el.checked;
+        else {
+          if (String(el.value).trim() === '') return;
+          nv = Number(el.value);
+          if (!isFinite(nv)) return;
+          nv = clampCfgValue(path, type === 'int' ? Math.round(nv) : nv);
+        }
+        setPath(S.cfg, path, nv);
+        if (el.type === 'checkbox' && el.getAttribute('data-reset') && nv) resetSession(el.getAttribute('data-reset'));
+        if (path === 'bj.decks') { S.bj.lastCountedKey = ''; }
+        saveSoon(); scheduleUI();
+      });
+      el.addEventListener('change', function () {
+        if (el.type !== 'checkbox') {
+          var v = clampCfgValue(path, type === 'int' ? Math.round(Number(el.value)) : Number(el.value));
+          if (!isFinite(v)) v = getPath(DEFAULT_CFG, path);
+          setPath(S.cfg, path, v);
+          el.value = v;
+          saveSoon(); scheduleUI();
+        }
+      });
+      el.__wmApply = applyInput;
+    });
+    q('#bjResetShoe').addEventListener('click', resetBjShoe);
+    q('#bjResetSession').addEventListener('click', function () { resetSession('bj'); });
+    q('#crResetSession').addEventListener('click', function () { resetSession('crash'); });
+    q('#mnResetSession').addEventListener('click', function () { resetSession('mines'); });
+    q('#btnCopyDiag').addEventListener('click', copyDiagnostics);
+    q('#btnResetAll').addEventListener('click', function () {
+      S.stats = emptyStats(); saveSoon(); log('info', 'Статистика сброшена'); scheduleUI();
+    });
+    // Перетаскивание окна
+    var drag = null;
+    ui.hdr.addEventListener('pointerdown', function (e) {
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      var p = ui.panel.getBoundingClientRect();
+      drag = { dx: e.clientX - p.left, dy: e.clientY - p.top, w: p.width, h: p.height };
+      ui.panel.style.left = p.left + 'px';
+      ui.panel.style.top = p.top + 'px';
+      ui.panel.style.right = 'auto';
+      ui.panel.style.bottom = 'auto';
+      try { ui.hdr.setPointerCapture(e.pointerId); } catch (e2) { /* ignore */ }
+      e.preventDefault();
+    });
+    ui.hdr.addEventListener('pointermove', function (e) {
+      if (!drag) return;
+      var x = clamp(e.clientX - drag.dx, 4, Math.max(4, window.innerWidth - drag.w - 4));
+      var y = clamp(e.clientY - drag.dy, 4, Math.max(4, window.innerHeight - 40));
+      ui.panel.style.left = x + 'px';
+      ui.panel.style.top = y + 'px';
+      drag.lastX = x; drag.lastY = y;
+    });
+    function endDrag(e) {
+      if (!drag) return;
+      if (drag.lastX != null) { S.cfg.ui.x = Math.round(drag.lastX); S.cfg.ui.y = Math.round(drag.lastY); saveSoon(); }
+      try { ui.hdr.releasePointerCapture(e.pointerId); } catch (e2) { /* ignore */ }
+      drag = null;
+    }
+    ui.hdr.addEventListener('pointerup', endDrag);
+    ui.hdr.addEventListener('pointercancel', endDrag);
+    // Alt+C — показать/скрыть
+    window.addEventListener('keydown', function (e) {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && (e.code === 'KeyC' || String(e.key).toLowerCase() === 'c')) {
+        var t = e.target;
+        var tag = t && t.tagName ? String(t.tagName).toUpperCase() : '';
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        S.cfg.ui.open = !S.cfg.ui.open;
+        S.cfg.ui.collapsed = false;
+        applyUiState(); saveSoon();
+        e.preventDefault();
+      }
+    }, true);
+    window.addEventListener('resize', function () {
+      if (S.cfg.ui.x != null && S.cfg.ui.y != null && !drag) positionPanelFromCfg();
+    });
+  }
+  function syncCfgInputs() {
+    qa('[data-cfg]').forEach(function (el) {
+      try { if (el.__wmApply) el.__wmApply(); } catch (e) { /* ignore */ }
+    });
+  }
+  function setTab(tab) {
+    S.cfg.ui.tab = tab;
+    qa('.tab').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-tab') === tab); });
+    qa('section[data-pane]').forEach(function (p) { p.classList.toggle('active', p.getAttribute('data-pane') === tab); });
+    saveSoon();
+    scheduleUI();
+  }
+  function positionPanelFromCfg() {
+    if (!ui) return;
+    var x = S.cfg.ui.x, y = S.cfg.ui.y;
+    if (x != null && y != null) {
+      var p = ui.panel.getBoundingClientRect();
+      x = clamp(Number(x), 4, Math.max(4, window.innerWidth - p.width - 4));
+      y = clamp(Number(y), 4, Math.max(4, window.innerHeight - 40));
+      ui.panel.style.left = x + 'px';
+      ui.panel.style.top = y + 'px';
+      ui.panel.style.right = 'auto';
+      ui.panel.style.bottom = 'auto';
+    } else {
+      ui.panel.style.left = '';
+      ui.panel.style.top = '';
+      ui.panel.style.right = '';
+      ui.panel.style.bottom = '';
+    }
+  }
+  function applyUiState() {
+    if (!ui) return;
+    ui.panel.hidden = !S.cfg.ui.open;
+    ui.panel.style.maxHeight = S.cfg.ui.collapsed ? 'none' : '';
+    var tabs = q('#tabs'), body = q('#body');
+    if (tabs) tabs.style.display = S.cfg.ui.collapsed ? 'none' : '';
+    if (body) body.style.display = S.cfg.ui.collapsed ? 'none' : '';
+    qa('.tab').forEach(function (b) { b.classList.toggle('active', b.getAttribute('data-tab') === S.cfg.ui.tab); });
+    qa('section[data-pane]').forEach(function (p) { p.classList.toggle('active', p.getAttribute('data-pane') === S.cfg.ui.tab); });
+    positionPanelFromCfg();
+  }
+
+  function scheduleUI() {
+    if (!ui || uiScheduled) return;
+    uiScheduled = true;
+    var delay = Math.max(0, 80 - (Date.now() - uiLastAt));
+    setTimeout(function () {
+      uiScheduled = false;
+      uiLastAt = Date.now();
+      try { updateUI(); } catch (e) { /* ignore */ }
+    }, delay);
+  }
+
+  function updateUI() {
+    if (!ui) return;
+    var now = performance.now();
+    // индикатор WS
+    setClass('#wsDot', 'on', !!S.wsConnected);
+    // синхронизация чекбоксов с cfg (например, после авто-стопа)
+    qa('[data-cfg]').forEach(function (el) {
+      if (el.type === 'checkbox') {
+        var v = !!getPath(S.cfg, el.getAttribute('data-cfg'));
+        if (el.checked !== v) el.checked = v;
+      }
+    });
+
+    /* ---------------- BJ ---------------- */
+    var m = S.bj.msg, seat = null, phase = '';
+    if (m) {
+      phase = m.ph || 'bet';
+      seat = bjOwnSeat(m);
+      var stEl = q('#bjStatus');
+      var me = toInt(m.me, -1);
+      var status;
+      if (m.watching) status = 'Наблюдение за столом';
+      else if (!seat) status = 'Стол #' + (m.round != null ? m.round : '?') + ' · вы не сидите за столом (me=' + me + ')';
+      else if (phase === 'bet') status = 'Фаза ставок · раунд #' + (m.round != null ? m.round : '?') + (seat.bet > 0 ? ' · ставка ' + fmtMoney(seat.bet).replace('+', '') + ' принята' : ' · ставка не сделана');
+      else if (phase === 'play') {
+        var active = bjActiveTurn(m, seat);
+        var turnSeat = (Array.isArray(m.seats) && m.seats[m.turn]) ? m.seats[m.turn] : null;
+        status = 'Игра · раунд #' + (m.round != null ? m.round : '?') + ' · ' + (active ? 'ВАШ ХОД' : (seat.done ? 'вы отыграли' : (turnSeat && turnSeat.n ? 'ход: ' + turnSeat.n : 'ход дилера/другого игрока')));
+      } else if (phase === 'over') {
+        status = 'Раунд #' + (m.round != null ? m.round : '?') + ' завершён' + (seat && seat.r ? ' · ' + seat.r : '');
+      } else status = 'Фаза: ' + phase;
+      if (m.err) status += ' · ⚠ ' + m.err;
+      if (stEl) { stEl.textContent = status; stEl.classList.toggle('warn', !!m.err || !!S.bj.autoDisabled); }
+      if (seat) {
+        var cards = Array.isArray(seat.p) ? seat.p : [];
+        var hv = handValue(cards);
+        setText('#bjHand', cards.length ? cards.map(cardLabel).join(' ') + ' = ' + hv.total + (hv.soft ? ' (мягк.)' : '') : '—');
+      } else setText('#bjHand', '—');
+      setText('#bjDealer', m ? bjDealerLabel(m, phase) : '—');
+      var adv = S.bj.advice;
+      var advTxt = adv ? bjDecisionName(adv) + (adv === 'H' ? ' (взять)' : (adv === 'S' ? ' (стоп)' : ' (удвоить)')) : '—';
+      if (!S.cfg.bj.autoPlay && adv) advTxt += ' · авто выкл.';
+      setText('#bjAdvice', advTxt);
+    } else {
+      setText('#bjStatus', 'Ожидание стола… Откройте стол Blackjack в игре.');
+      setText('#bjHand', '—'); setText('#bjDealer', '—'); setText('#bjAdvice', '—');
+    }
+    var tc = bjTrueCount();
+    var decks = clamp(toInt(S.cfg.bj.decks, 6), 1, 8);
+    var countTxt = 'RC ' + (S.bj.runningCount >= 0 ? '+' : '') + S.bj.runningCount + ' · TC ' + (tc >= 0 ? '+' : '') + tc.toFixed(1) + ' · ' + S.bj.cardsSeen + ' карт';
+    if (S.bj.cardsSeen > decks * 52 * 0.75) countTxt += ' · пора сбросить';
+    setText('#bjCount', countTxt);
+    var bjs = S.stats.bj;
+    var bh = q('#bjStats');
+    if (bh) bh.innerHTML = 'Всего: <b>' + bjs.hands + '</b> рук · W/L/P <b>' + bjs.wins + '/' + bjs.losses + '/' + bjs.pushes + '</b> · BJ <b>' + bjs.blackjacks + '</b><br>Итог: <b class="' + (bjs.net >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(bjs.net) + '</b> · Сессия: <b class="' + (S.bj.sessionNet >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(S.bj.sessionNet) + '</b> (' + S.bj.sessionHands + ' рук)' + (S.bj.autoDisabled ? ' · <span class="neg">авто остановлено</span>' : '');
+
+    /* ---------------- CRASH ---------------- */
+    var cm = S.crash.msg;
+    if (cm) {
+      var cphase = cm.phase || 'none';
+      var cs = q('#crStatus');
+      var live = crashAt(cm, S.crash.at, now);
+      var cstatus = 'Фаза: ' + (cphase === 'bets' ? 'ставки' : (cphase === 'run' ? 'полёт' : (cphase === 'crashed' ? 'краш' : cphase)));
+      if (cphase === 'bets' && isNum(cm.in)) cstatus += ' · до старта ' + Math.max(0, (cm.in - (now - S.crash.at)) / 1000).toFixed(1) + 'с';
+      if (cphase === 'crashed' && isNum(cm.next)) cstatus += ' · следующий через ' + Math.max(0, (cm.next - (now - S.crash.at)) / 1000).toFixed(1) + 'с';
+      var ce = cm.err || S.crash.err;
+      if (ce) cstatus += ' · ⚠ ' + ce;
+      if (cs) { cs.textContent = cstatus; cs.classList.toggle('warn', !!ce || (S.cfg.crash.autoBet && S.crash.autoDisabled)); }
+      setText('#crRound', (cm.n != null ? '#' + cm.n : '—') + (cm.hash ? ' · ' + String(cm.hash).slice(0, 12) + '…' : ''));
+      var lvTxt = cphase === 'run' ? live.toFixed(2) + 'x' : (cphase === 'crashed' && isNum(cm.crash) ? cm.crash.toFixed(2) + 'x' : '—');
+      lvTxt += ' / ' + fmtTarget(clamp(toNum(S.cfg.crash.target, 2), 1.01, 999)) + 'x' + (S.cfg.crash.serverAuto ? ' (сервер)' : ' (клиент)');
+      setText('#crLive', lvTxt);
+      var mine = cm.mine;
+      if (mine) {
+        var mtxt = fmtMoney(mine.bet).replace('+', '') + ' · ';
+        if (toNum(mine.out, 0) > 0) mtxt += 'выигрыш ' + fmtTarget(toNum(mine.out, 0)) + 'x → ' + fmtMoney(mine.paid) + ' (' + fmtMoney(toNum(mine.paid, 0) - toNum(mine.bet, 0)) + ')';
+        else if (cphase === 'crashed') mtxt += 'проигрыш (' + (isNum(cm.crash) ? cm.crash.toFixed(2) + 'x' : 'crash') + ')';
+        else mtxt += 'в игре' + (toNum(mine.auto, 0) > 0 ? ' · авто ' + fmtTarget(toNum(mine.auto, 0)) + 'x' : ' · без авто');
+        setText('#crMine', mtxt);
+      } else setText('#crMine', cphase === 'bets' ? 'нет (можно ставить)' : 'нет');
+      var leak = crashLeakForCurrent();
+      var leakEl = q('#crLeak');
+      if (leak) { setText('#crLeak', '⚠ ПРЕДСКАЗАН ' + leak.predicted.toFixed(2) + 'x'); if (leakEl) leakEl.className = 'warn'; }
+      else if (crashSeedPending()) { setText('#crLeak', 'проверка seed…'); if (leakEl) leakEl.className = 'accent'; }
+      else { setText('#crLeak', 'не обнаружен'); if (leakEl) leakEl.className = ''; }
+      // История
+      var hist = Array.isArray(cm.history) ? cm.history : [];
+      if (hist.length) {
+        var hh = hist.slice(0, 10).map(function (e) {
+          var id = String(e.n != null ? e.n : e.hash);
+          var v = S.crash.verify[id];
+          return '#' + escapeHtml(e.n != null ? e.n : '?') + ' ' + (isNum(e.crash) ? e.crash.toFixed(2) + 'x' : '?') + (v === true ? ' <span class="ok">✓</span>' : (v === false ? ' <span class="bad">✗</span>' : ''));
+        }).join(' · ');
+        var he = q('#crHist'); if (he) he.innerHTML = 'История: ' + hh;
+      } else setText('#crHist', 'История: —');
+    } else {
+      setText('#crStatus', 'Ожидание стола… Откройте Crash в игре.'); setText('#crRound', '—'); setText('#crLive', '—'); setText('#crMine', '—'); setText('#crLeak', 'не обнаружен'); setText('#crHist', '—');
+    }
+    var crs = S.stats.crash;
+    var che = q('#crStats');
+    if (che) che.innerHTML = 'Раундов: <b>' + crs.rounds + '</b> · W/L <b>' + crs.wins + '/' + crs.losses + '</b> · проверок честности <b class="pos">' + crs.verified + '</b>' + (crs.bad ? ' / <b class="neg">' + crs.bad + ' ✗</b>' : '') + '<br>Итог: <b class="' + (crs.net >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(crs.net) + '</b> · Сессия: <b class="' + (S.crash.sessionNet >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(S.crash.sessionNet) + '</b> (' + S.crash.sessionRounds + ')' + (S.crash.autoDisabled ? ' · <span class="neg">авто остановлено</span>' : '');
+
+    /* ---------------- MINES ---------------- */
+    var mm = S.mines.msg;
+    if (mm) {
+      var mphase = mm.phase || 'none';
+      var ms = q('#mnStatus');
+      var mstatus = 'Фаза: ' + (mphase === 'bets' ? 'ставки' : (mphase === 'pick' ? 'выбор клеток' : (mphase === 'turn' ? 'анимация' : (mphase === 'over' ? 'раунд окончен' : mphase))));
+      var leftM = null;
+      if (isNum(mm.in)) leftM = mm.in - (now - S.mines.at);
+      else if (isNum(mm.left)) leftM = mm.left - (now - S.mines.at);
+      if (leftM != null && (mphase === 'bets' || mphase === 'pick')) mstatus += ' · ' + Math.max(0, leftM / 1000).toFixed(1) + 'с';
+      if (mm.mines != null) mstatus += ' · мин: ' + mm.mines;
+      var meErr = mm.err || S.mines.err;
+      if (meErr) mstatus += ' · ⚠ ' + meErr;
+      if (ms) { ms.textContent = mstatus; ms.classList.toggle('warn', !!meErr || (S.cfg.mines.autoBet && S.mines.autoDisabled)); }
+      setText('#mnRound', (mm.n != null ? '#' + mm.n : '—') + (mm.step != null ? ':' + mm.step : '') + (mm.hash ? ' · ' + String(mm.hash).slice(0, 10) + '…' : ''));
+      var own = mm.mine;
+      var ownActive = mineActive(own);
+      var K = minePicks(own);
+      var wantP = clamp(toInt(S.cfg.mines.pickTarget, 3), 1, 24);
+      var maxP = isNum(mm.picks) ? clamp(Math.floor(mm.picks), 1, 24) : 24;
+      var effT = Math.min(wantP, maxP);
+      if (own) {
+        var ptxt = K.length + ' / ' + effT + ' пиков';
+        if (toNum(own.out, 0) > 0) ptxt += ' · забрал ' + fmtTarget(toNum(own.out, 0)) + 'x → ' + fmtMoney(own.paid) + ' (' + fmtMoney(toNum(own.paid, 0) - toNum(own.bet, 0)) + ')';
+        else if (toNum(own.boom, 0) > 0) ptxt += ' · 💥 мина (' + fmtMoney(-toNum(own.bet, 0)) + ')';
+        else ptxt += ' · в игре' + (own.survived != null ? ' · survived ' + own.survived : '');
+        setText('#mnPicks', ptxt);
+      } else setText('#mnPicks', mphase === 'bets' || mphase === 'pick' ? 'нет (можно ставить)' : 'нет');
+      var mleak = minesLeakForCurrent();
+      var mleakEl = q('#mnLeak');
+      if (mleak) { setText('#mnLeak', '⚠ РАСКРЫТ · мин ' + mleak.mines); if (mleakEl) mleakEl.className = 'warn'; }
+      else if (minesSeedPending()) { setText('#mnLeak', 'проверка seed…'); if (mleakEl) mleakEl.className = 'accent'; }
+      else { setText('#mnLeak', 'не обнаружен'); if (mleakEl) mleakEl.className = ''; }
+      // Поле
+      var cells = qa('#mnBoard .cell');
+      var board = typeof mm.board === 'string' ? mm.board : '';
+      var i, c, ch, cls;
+      for (i = 0; i < cells.length; i++) {
+        ch = board.length > i ? board.charAt(i) : '.';
+        cls = 'cell';
+        if (ch === 's') cls += ' s';
+        else if (ch === 'x') cls += ' x';
+        else if (ch === 'm') cls += ' m';
+        if (K.indexOf(i) >= 0) cls += ' picked';
+        if (ch === '.') {
+          if (mleak) cls += mleak.mineSet[i] ? ' pm' : ' ps';
+        }
+        if (cells[i].className !== cls) cells[i].className = cls;
+        var label = ch === 's' ? '✓' : (ch === 'x' || ch === 'm' ? '✹' : (mleak && ch === '.' ? (mleak.mineSet[i] ? '!' : '•') : ''));
+        if (cells[i].textContent !== label) cells[i].textContent = label;
+        var ttl = String.fromCharCode(65 + (i % 8)) + (Math.floor(i / 8) + 1) + (ch === 's' ? ': безопасно' : (ch === 'x' || ch === 'm' ? ': мина' : (mleak && ch === '.' ? (mleak.mineSet[i] ? ': предсказана мина' : ': предсказано безопасно') : '')));
+        if (cells[i].title !== ttl) cells[i].title = ttl;
+      }
+    } else {
+      setText('#mnStatus', 'Ожидание стола… Откройте Mines в игре.'); setText('#mnRound', '—'); setText('#mnPicks', '—'); setText('#mnLeak', 'не обнаружен');
+    }
+    var mns = S.stats.mines;
+    var mne = q('#mnStats');
+    if (mne) mne.innerHTML = 'Ставок: <b>' + mns.bets + '</b> · W/L <b>' + mns.wins + '/' + mns.losses + '</b> · пиков <b>' + mns.picks + '</b> · проверок <b class="pos">' + mns.verified + '</b>' + (mns.bad ? ' / <b class="neg">' + mns.bad + ' ✗</b>' : '') + '<br>Итог: <b class="' + (mns.net >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(mns.net) + '</b> · Сессия: <b class="' + (S.mines.sessionNet >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(S.mines.sessionNet) + '</b> (' + S.mines.sessionRounds + ')' + (S.mines.autoDisabled ? ' · <span class="neg">авто остановлено</span>' : '');
+
+    /* ---------------- Диагностика ---------------- */
+    var all = q('#allStats');
+    if (all) {
+      all.innerHTML = '<b>BLACKJACK</b> · рук: ' + bjs.hands + ' · W/L/P: ' + bjs.wins + '/' + bjs.losses + '/' + bjs.pushes + ' · итог: <b class="' + (bjs.net >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(bjs.net) + '</b><br>' +
+        '<b>CRASH</b> · раундов: ' + crs.rounds + ' · W/L: ' + crs.wins + '/' + crs.losses + ' · проверок: ' + crs.verified + (crs.bad ? ' (ошибок ' + crs.bad + ')' : '') + ' · итог: <b class="' + (crs.net >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(crs.net) + '</b><br>' +
+        '<b>MINES</b> · ставок: ' + mns.bets + ' · W/L: ' + mns.wins + '/' + mns.losses + ' · итог: <b class="' + (mns.net >= 0 ? 'pos' : 'neg') + '">' + fmtMoney(mns.net) + '</b><br>' +
+        '<span style="color:#8b8b9a">WS: ' + (S.wsConnected ? 'подключён' : 'нет соединения') + (S.wsUrl ? ' · ' + escapeHtml(String(S.wsUrl).replace(/^wss?:\/\//, '').slice(0, 42)) + '…' : '') + ' · команд в очереди: ' + cmdQueue.length + '</span>';
+    }
+    var logBox = q('#logBox');
+    if (logBox) {
+      var lines = S.log.slice(-25).map(function (l) {
+        return '<div class="' + escapeHtml(l.kind) + '"><span class="t">' + timeStr(l.t) + '</span>' + escapeHtml(l.text) + '</div>';
+      }).join('');
+      if (logBox.__html !== lines) { logBox.innerHTML = lines; logBox.__html = lines; logBox.scrollTop = logBox.scrollHeight; }
+    }
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
+  }
+  function copyDiagnostics() {
+    var diag = {
+      v: VERSION, at: new Date().toISOString(), url: String(W.location && W.location.href || ''),
+      wsConnected: S.wsConnected, cfg: S.cfg, stats: S.stats,
+      crash: { roundKey: S.crash.roundKey, leak: S.crash.leak, last: S.lastRaw.crash },
+      mines: { roundKey: S.mines.roundKey, leak: S.mines.leak ? { mines: S.mines.leak.mines, key: S.mines.leak.key } : null, last: S.lastRaw.mines },
+      bj: { advice: S.bj.advice, count: { rc: S.bj.runningCount, seen: S.bj.cardsSeen }, last: S.lastRaw.bj },
+      log: S.log.slice(-30)
+    };
+    var text = JSON.stringify(diag, null, 2);
+    function done(ok) { log(ok ? 'info' : 'warn', ok ? 'Диагностика скопирована в буфер обмена' : 'Не удалось скопировать диагностику'); }
+    try {
+      var nav = W.navigator || navigator;
+      if (nav.clipboard && nav.clipboard.writeText) {
+        nav.clipboard.writeText(text).then(function () { done(true); }, function () { fallbackCopy(text, done); });
+      } else fallbackCopy(text, done);
+    } catch (e) { fallbackCopy(text, done); }
+  }
+  function fallbackCopy(text, done) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+      (document.body || document.documentElement).appendChild(ta);
+      ta.select();
+      var ok = document.execCommand && document.execCommand('copy');
+      ta.remove();
+      done(!!ok);
+    } catch (e) { done(false); }
+  }
+
+  /* ----------------------------------------------------------------------- */
+  /* Инициализация                                                            */
+  /* ----------------------------------------------------------------------- */
+  loadStore();
+  installWsHook();
+
+  // Если original WebSocket появится позже (редкий случай) — повторим попытку.
+  var wsRetry = 0;
+  var wsTimer = setInterval(function () {
+    wsRetry++;
+    try {
+      if (W.WebSocket && W.WebSocket.__wmCasinoWrapped) { clearInterval(wsTimer); return; }
+      installWsHook();
+      if (wsRetry > 50) clearInterval(wsTimer);
+    } catch (e) { try { clearInterval(wsTimer); } catch (e2) { /* ignore */ } }
+  }, 200);
+
+  if (!W.__wmCasinoTest) {
+    var uiTries = 0;
+    var uiTimer = setInterval(function () {
+      uiTries++;
+      try {
+        mountUI();
+        if (ui || uiTries > 150) clearInterval(uiTimer);
+      } catch (e) { if (uiTries > 150) clearInterval(uiTimer); }
+    }, 200);
+    try { mountUI(); } catch (e) { /* ignore */ }
+  }
+
+  // Небольшой публичный API для отладки/тестов (не используется игрой).
+  W.__wmCasinoHelper = {
+    version: VERSION,
+    state: S,
+    queueCmd: queueCmd,
+    api: {
+      bjStrategy: bjStrategy,
+      handValue: handValue,
+      crashPointFromHash: crashPointFromHash,
+      crashPointFromSeed: crashPointFromSeed,
+      minesShuffle: minesShuffle,
+      verifyCrashEntry: verifyCrashEntry,
+      takeCommand: takeCommand,
+      outboundHook: outboundHook,
+      autoCrashTick: autoCrashTick,
+      autoMinesTick: autoMinesTick,
+      autoBjPlay: autoBjPlay,
+      autoBjBet: autoBjBet,
+      onCrashMessage: onCrashMessage,
+      onMinesMessage: onMinesMessage,
+      onBjMessage: onBjMessage,
+      resetSession: resetSession,
+      crashAt: crashAt,
+      safeTarget: safeTarget
+    }
+  };
+})();
